@@ -193,6 +193,91 @@ final class CelineRoomEnvironmentV80 {
         }
     }
 
+    // Runtime partition bytes, pinned from the audited APK and matching Git blobs.
+    // These are not the library-original source_sha256 values in assembly.json.
+    static final class RoomGlbSpec {
+        final String id, path, sha256;
+        final int length;
+        RoomGlbSpec(String id, String path, int length, String sha256) {
+            this.id = id;
+            this.path = path;
+            this.length = length;
+            this.sha256 = sha256;
+        }
+    }
+
+    private static final RoomGlbSpec[] ROOM_GLB_INPUTS = {
+            new RoomGlbSpec("room_shell", ROOM_PARTITION_BASE + "room_shell.glb", 13944, "9362e817b0091eef27af3303de786fa2db78ed9e6a7e902725ba8b84f60fd8f0"),
+            new RoomGlbSpec("room_bed", ROOM_PARTITION_BASE + "room_bed.glb", 17208076, "ca6e8c5518b8c269b178e2a6102b8f9ddf01634322dbf8a2ca7024f7630fd52a"),
+            new RoomGlbSpec("room_dresser", ROOM_PARTITION_BASE + "room_dresser.glb", 14954896, "671f34534e651387457c151deadf9abd08e9cda19b5717cff2db8fb7cc831d21"),
+            new RoomGlbSpec("room_plant_large", ROOM_PARTITION_BASE + "room_plant_large.glb", 17927900, "b2a8be9b2f3f7f09a60fea3ae8ad986610e0f532fa4cdadfa53a51a9463a3122"),
+            new RoomGlbSpec("room_plant_small", ROOM_PARTITION_BASE + "room_plant_small.glb", 15309492, "f5393435477ab244016a9118e0fe18923554ec9dbd44c4dd9d2b869285881057"),
+            new RoomGlbSpec("room_floor_lamp", ROOM_PARTITION_BASE + "room_floor_lamp.glb", 6236436, "137f59c16aaba031d077f68872f6782468c242465cd918b4c207321742b0b886"),
+            new RoomGlbSpec("room_nightstand_back", ROOM_PARTITION_BASE + "room_nightstand_rear.glb", 8088312, "e3355f87acf17bcc002707712358a7812b39111be178d0be5d66be150e14e3a3"),
+            new RoomGlbSpec("room_nightstand_front", ROOM_PARTITION_BASE + "room_nightstand_front.glb", 8088316, "336755863a9e59f0663fdc2852a9dc727476723906c0aa6a207f02dbefa8cfc4"),
+            new RoomGlbSpec("room_lounge_chair", ROOM_PARTITION_BASE + "room_lounge_chair.glb", 11295512, "27f2f997cef31b7f96f91a88bb7feb81d8502fa75c33877e25f2699f23ece870"),
+            new RoomGlbSpec("room_rug", ROOM_PARTITION_BASE + "room_rug.glb", 22772412, "e761844a6128d4323afdf2d0d15208e1f51ae72287b70a5835d554110a88b8c4"),
+            new RoomGlbSpec("room_foreground_table", ROOM_PARTITION_BASE + "room_foreground_table.glb", 8546656, "9ef3da701e7696deb2547c6674b222d1f79ffdca04e506ec9bf6c4c767dc754d"),
+            new RoomGlbSpec("room_window_drapes", ROOM_PARTITION_BASE + "room_window_drapes.glb", 18551108, "c070b36a8d25da6ed5295b327c01d9aa215ac4d7bdab3035225c0689bb6b6ac5"),
+            new RoomGlbSpec("room_wall_shelf_books", ROOM_PARTITION_BASE + "room_wall_shelf_books.glb", 7271720, "6191aeb59176404b64068a48f121f132eae17e76852bfbf0e85c0c6a5d7113aa"),
+            new RoomGlbSpec("room_round_mirror", ROOM_PARTITION_BASE + "room_round_mirror.glb", 6290528, "ea8d579bbdf2bdf9846b7ad542d380edbe5a77fba1f6281f93d7ec201ceea667")
+    };
+
+    static RoomGlbSpec requireRoomGlbSpec(int index, String path, String id) {
+        if (index < 0 || index >= ROOM_GLB_INPUTS.length) {
+            throw new IllegalStateException("Unknown room GLB partition index: " + index);
+        }
+        RoomGlbSpec spec = ROOM_GLB_INPUTS[index];
+        if (!spec.path.equals(path) || !spec.id.equals(id)) {
+            throw new IllegalStateException("Room GLB partition identity mismatch: " + index + " " + path + " " + id);
+        }
+        return spec;
+    }
+
+    static ByteBuffer readExactRoomGlb(InputStream in, RoomGlbSpec spec,
+            CleanupReport report) throws Exception {
+        Throwable primary = null;
+        try {
+            if (spec.length <= 0) throw new IllegalArgumentException("Invalid pinned GLB length");
+            ByteBuffer buffer = ByteBuffer.allocateDirect(spec.length).order(ByteOrder.nativeOrder());
+            byte[] chunk = new byte[Math.min(64 * 1024, spec.length)];
+            while (buffer.hasRemaining()) {
+                int requested = Math.min(chunk.length, buffer.remaining());
+                int count = in.read(chunk, 0, requested);
+                if (count <= 0 || count > requested) {
+                    throw new java.io.IOException("Invalid room GLB read: " + spec.id
+                            + " at byte " + buffer.position() + ": " + count);
+                }
+                buffer.put(chunk, 0, count);
+            }
+            if (in.read() != -1) throw new java.io.IOException("Room GLB exceeds pinned length: " + spec.id);
+            buffer.flip();
+            MessageDigest hash = MessageDigest.getInstance("SHA-256");
+            hash.update(buffer.duplicate());
+            StringBuilder digest = new StringBuilder(64);
+            for (byte b : hash.digest()) {
+                digest.append(Character.forDigit((b >>> 4) & 15, 16));
+                digest.append(Character.forDigit(b & 15, 16));
+            }
+            if (!spec.sha256.contentEquals(digest)) {
+                throw new java.io.IOException("Room GLB SHA-256 mismatch: " + spec.id);
+            }
+            // No alias escapes before createAsset; digesting the duplicate leaves position/limit intact.
+            return buffer;
+        } catch (Exception | Error error) {
+            primary = error;
+            report.record("room GLB read " + spec.id, error, false);
+            throw error;
+        } finally {
+            try {
+                in.close();
+            } catch (Exception | Error closeError) {
+                report.record("room GLB close " + spec.id, closeError, false);
+                if (primary == null) throw closeError;
+            }
+        }
+    }
+
     static void requireS25FloorCeilingPlanes(float[] floorBounds, float[] ceilingBounds,
             double toleranceM) {
         final double[][] expected = {
@@ -690,6 +775,7 @@ final class CelineRoomEnvironmentV80 {
             ArrayList<FilamentAsset> candidates = new ArrayList<>(ROOM_PATHS.length);
             CleanupReport floorReport = null;
             CleanupReport layoutReadReport = new CleanupReport(null);
+            CleanupReport glbReadReport = new CleanupReport(null);
             try {
                 CelineRoomWorldContractV80 contract = CelineRoomWorldContractV80.load(context);
                 Map<String, JSONObject> exactLayout = readExactS25Layout(layoutReadReport);
@@ -704,7 +790,8 @@ final class CelineRoomEnvironmentV80 {
                 int renderables = 0;
                 for (int partitionIndex = 0; partitionIndex < ROOM_PATHS.length; partitionIndex++) {
                     final String roomPath = ROOM_PATHS[partitionIndex];
-                    ByteBuffer source = readAsset(context, roomPath);
+                    String authoredId = partitionIndex == 0 ? "room_shell" : S25_IDS[partitionIndex - 1];
+                    ByteBuffer source = readAsset(context, partitionIndex, roomPath, authoredId, glbReadReport);
                     FilamentAsset part = assetLoader.createAsset(source);
                     if (part == null) {
                         throw new IllegalStateException("gltfio konnte Raum-Partition nicht laden: " + roomPath);
@@ -723,7 +810,6 @@ final class CelineRoomEnvironmentV80 {
                         // WorldContract offset is allowed on the shell alone.
                         verifyNativeS25ShellFrame(part);
                     } else {
-                        String authoredId = S25_IDS[partitionIndex - 1];
                         verifiedFurnitureMeshNodes += applyExactS25Furniture(
                                 part, authoredId, exactLayout.get(authoredId),
                                 expectedS25Roots, expectedS25Meshes, expectedS25RootIds,
@@ -846,7 +932,8 @@ final class CelineRoomEnvironmentV80 {
                 roomBuilt = false;
                 CleanupReport report = floorReport != null && floorReport.primary == error
                         ? floorReport : (layoutReadReport.primary == error
-                                ? layoutReadReport : new CleanupReport(error));
+                                ? layoutReadReport : (glbReadReport.primary == error
+                                        ? glbReadReport : new CleanupReport(error)));
                 lastCleanupReport = report;
                 // Auxiliary setup happens after transfer to roomAssets. Preserve
                 // the existing ownership boundary on failures before that phase.
@@ -1889,32 +1976,10 @@ final class CelineRoomEnvironmentV80 {
         }
     }
 
-    private static ByteBuffer readAsset(Context context, String path) throws Exception {
-        try (InputStream in = context.getAssets().open(path)) {
-            int expected = Math.max(8_192, in.available());
-            ByteBuffer buffer = ByteBuffer.allocateDirect(expected)
-                    .order(ByteOrder.nativeOrder());
-            byte[] chunk = new byte[64 * 1024];
-            int read;
-            while ((read = in.read(chunk)) >= 0) {
-                if (read <= 0) continue;
-                if (buffer.remaining() < read) {
-                    int needed = buffer.position() + read;
-                    int capacity = buffer.capacity();
-                    while (capacity < needed) {
-                        capacity = Math.max(capacity + 8_192, capacity * 2);
-                    }
-                    ByteBuffer grown = ByteBuffer.allocateDirect(capacity)
-                            .order(ByteOrder.nativeOrder());
-                    buffer.flip();
-                    grown.put(buffer);
-                    buffer = grown;
-                }
-                buffer.put(chunk, 0, read);
-            }
-            buffer.flip();
-            return buffer;
-        }
+    private static ByteBuffer readAsset(Context context, int index, String path, String id,
+            CleanupReport report) throws Exception {
+        RoomGlbSpec spec = requireRoomGlbSpec(index, path, id);
+        return readExactRoomGlb(context.getAssets().open(spec.path), spec, report);
     }
 
     private static Object field(Object target, String name) throws Exception {
