@@ -571,6 +571,28 @@ final class CelineRoomEnvironmentV80 {
                         + " AndroidPixels=UNVERIFIED G2.3=PAUSED");
     }
 
+    // State construction stays serialized; failure diagnostics must not hold
+    // the same monitor that Canvas uses for its current Room lookup.
+    static <K, S> S getOrCreateRoomState(Map<K, S> states, K key,
+            java.util.concurrent.Callable<S> factory,
+            java.util.function.Consumer<CleanupReport> diagnose) {
+        Throwable failure;
+        synchronized (states) {
+            S state = states.get(key);
+            if (state != null) return state;
+            try {
+                state = factory.call();
+                states.put(key, state);
+                return state;
+            } catch (Throwable error) {
+                failure = error;
+            }
+        }
+        CleanupReport report = new CleanupReport(failure);
+        report.attempt("ROOM-199", false, () -> diagnose.accept(report));
+        return null;
+    }
+
     static boolean ensure(Context context, Celine3DView view) {
         if (context == null || view == null) return false;
         // Main-thread attachment callbacks must not enter the worker-owned gltfio.
@@ -579,21 +601,11 @@ final class CelineRoomEnvironmentV80 {
             view.dispatchFilamentWork(() -> ensure(context, view));
             return false;
         }
-        State state;
-        synchronized (STATES) {
-            state = STATES.get(view);
-            if (state == null) {
-                try {
-                    state = new State(context.getApplicationContext(), view);
-                    STATES.put(view, state);
-                } catch (Throwable error) {
-                    Celine3DDiagnostics.error(context, "ROOM-199",
-                            "Filament-Raum Initialisierung FEHLER", error);
-                    return false;
-                }
-            }
-        }
-        return state.ensureBuilt();
+        State state = getOrCreateRoomState(STATES, view,
+                () -> new State(context.getApplicationContext(), view),
+                report -> Celine3DDiagnostics.error(context, "ROOM-199",
+                        "Filament-Raum Initialisierung FEHLER", report.primary));
+        return state != null && state.ensureBuilt();
     }
 
     static void release(Celine3DView view) {
