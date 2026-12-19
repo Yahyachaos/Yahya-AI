@@ -351,6 +351,32 @@ final class CelineRoomEnvironmentV80 {
         measured.append(' ').append(name).append("_m=").append(actual);
     }
 
+    // Resolve the current component on the owner immediately before its Box getter.
+    // A nonzero instance is necessary, not a proof of native ownership or lifetime.
+    static <B> B readCheckedRoomBox(int entity, int instance,
+            java.util.function.IntFunction<B> getter) {
+        if (instance == 0) {
+            throw new IllegalStateException("Missing Room renderable instance: " + entity);
+        }
+        B box = getter.apply(instance);
+        if (box == null) {
+            throw new IllegalStateException("Missing Room local Box: " + entity);
+        }
+        return box;
+    }
+
+    static void requireRoomLocalBounds(int entity, float[] center, float[] extent) {
+        if (center == null || extent == null || center.length != 3 || extent.length != 3) {
+            throw new IllegalStateException("Malformed Room local Box: " + entity);
+        }
+        for (int axis = 0; axis < 3; axis++) {
+            if (!Float.isFinite(center[axis]) || !Float.isFinite(extent[axis])
+                    || extent[axis] < 0f) {
+                throw new IllegalStateException("Invalid Room local Box: " + entity + " axis=" + axis);
+            }
+        }
+    }
+
     static CleanupReport floorBindingFailure(Throwable floorError,
             java.util.function.Consumer<Throwable> diagnose) {
         CleanupReport report = new CleanupReport(floorError);
@@ -1298,10 +1324,11 @@ final class CelineRoomEnvironmentV80 {
                 liveMeshes.put(entity, actual);
                 // Filament's Box is mesh-local; transform all eight corners by
                 // this *observed* post-attachment GLB mesh world matrix.
-                Box box = renderables.getAxisAlignedBoundingBox(
-                        renderables.getInstance(entity), new Box());
+                Box box = readCheckedRoomBox(entity, renderables.getInstance(entity),
+                        handle -> renderables.getAxisAlignedBoundingBox(handle, new Box()));
                 float[] center = box.getCenter();
                 float[] extent = box.getHalfExtent();
+                requireRoomLocalBounds(entity, center, extent);
                 float[] furnitureBounds = perFurnitureWorldBounds.get(meshIds.get(entity));
                 for (int corner = 0; corner < 8; corner++) {
                     float x = center[0] + ((corner & 1) == 0 ? -extent[0] : extent[0]);
@@ -1489,10 +1516,11 @@ final class CelineRoomEnvironmentV80 {
                         throw new IllegalStateException("Nonfinite attached S25 shell mesh");
                     }
                 }
-                Box box = renderables.getAxisAlignedBoundingBox(
-                        renderables.getInstance(entity), new Box());
+                Box box = readCheckedRoomBox(entity, renderables.getInstance(entity),
+                        handle -> renderables.getAxisAlignedBoundingBox(handle, new Box()));
                 float[] center = box.getCenter();
                 float[] extent = box.getHalfExtent();
+                requireRoomLocalBounds(entity, center, extent);
                 for (int corner = 0; corner < 8; corner++) {
                     float x = center[0] + ((corner & 1) == 0 ? -extent[0] : extent[0]);
                     float y = center[1] + ((corner & 2) == 0 ? -extent[1] : extent[1]);
@@ -1664,10 +1692,12 @@ final class CelineRoomEnvironmentV80 {
                 }
                 // Filament 1.72.0 exposes an explicit Box out-argument and
                 // float[3] getters (not the newer getCenterX() accessors).
-                Box b = manager.getAxisAlignedBoundingBox(renderInstance, new Box());
+                Box b = readCheckedRoomBox(entity, renderInstance,
+                        handle -> manager.getAxisAlignedBoundingBox(handle, new Box()));
                 float[] matrix = transforms.getWorldTransform(transformInstance, new float[16]);
                 float[] c = b.getCenter();
                 float[] r = b.getHalfExtent();
+                requireRoomLocalBounds(entity, c, r);
                 for (int corner = 0; corner < 8; corner++) {
                     float x = c[0] + ((corner & 1) == 0 ? -r[0] : r[0]);
                     float y = c[1] + ((corner & 2) == 0 ? -r[1] : r[1]);
