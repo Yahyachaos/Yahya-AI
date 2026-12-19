@@ -181,6 +181,59 @@ final class CelineRoomEnvironmentV80 {
         }
     }
 
+    static String requireS25ShellRelations(float[] shell, float[] floor, float[] ceiling,
+            float[] back, float[] left, float[] right, double toleranceM) {
+        StringBuilder measured = new StringBuilder();
+        requireS25Distance(measured, "clearX", right[0], left[3], 4.40, toleranceM);
+        requireS25Distance(measured, "clearY", ceiling[1], floor[4], 2.65, toleranceM);
+        requireS25Distance(measured, "clearZ", back[2], shell[2], 4.20, toleranceM);
+        float[][] walls = {back, left, right};
+        String[] names = {"back", "left", "right"};
+        double[][] spans = {{4.40, 2.65, 0.10}, {0.10, 2.65, 4.20}, {0.10, 2.65, 4.20}};
+        for (int w = 0; w < walls.length; w++) {
+            float[] wall = walls[w];
+            String name = names[w];
+            for (int axis = 0; axis < 3; axis++) {
+                requireS25Distance(measured, name + "Span" + "XYZ".charAt(axis),
+                        wall[axis + 3], wall[axis], spans[w][axis], toleranceM);
+            }
+            requireS25Distance(measured, name + "FloorJoint", wall[1], floor[4], 0, toleranceM);
+            requireS25Distance(measured, name + "CeilingJoint", ceiling[1], wall[4], 0, toleranceM);
+        }
+        float[][] slabs = {floor, ceiling};
+        String[] slabNames = {"floor", "ceiling"};
+        for (int s = 0; s < slabs.length; s++) {
+            float[] slab = slabs[s];
+            String name = slabNames[s];
+            requireS25Distance(measured, name + "Thickness", slab[4], slab[1], 0.10, toleranceM);
+            requireS25Distance(measured, name + "LeftJoint", slab[0], left[3], 0, toleranceM);
+            requireS25Distance(measured, name + "RightJoint", right[0], slab[3], 0, toleranceM);
+            requireS25Distance(measured, name + "BackJoint", back[2], slab[5], 0, toleranceM);
+        }
+        requireS25Distance(measured, "backLeftJoint", back[0], left[3], 0, toleranceM);
+        requireS25Distance(measured, "backRightJoint", right[0], back[3], 0, toleranceM);
+        float[][] frontEdges = {floor, ceiling, left, right};
+        String[] edgeNames = {"floor", "ceiling", "left", "right"};
+        for (int e = 0; e < frontEdges.length; e++) {
+            requireS25Distance(measured, edgeNames[e] + "FrontJoint", frontEdges[e][2],
+                    shell[2], 0, toleranceM);
+            requireS25Distance(measured, edgeNames[e] + "ClearDepth", back[2],
+                    frontEdges[e][2], 4.20, toleranceM);
+        }
+        return measured.toString();
+    }
+
+    private static void requireS25Distance(StringBuilder measured, String name,
+            float end, float start, double expected, double toleranceM) {
+        // Promote the stored bounds before subtracting; do not round a span to float again.
+        double actual = (double) end - (double) start;
+        if (!Double.isFinite(actual) || Math.abs(actual - expected) > toleranceM) {
+            throw new IllegalStateException("S25 shell relation mismatch " + name
+                    + " actual=" + actual + " expected=" + expected);
+        }
+        measured.append(' ').append(name).append("_m=").append(actual);
+    }
+
     static CleanupReport floorBindingFailure(Throwable floorError,
             java.util.function.Consumer<Throwable> diagnose) {
         CleanupReport report = new CleanupReport(floorError);
@@ -1450,6 +1503,8 @@ final class CelineRoomEnvironmentV80 {
                 throw new IllegalStateException(
                         "S25 front-wall geometry remains after Scene detachment");
             }
+            String shellRelations = requireS25ShellRelations(shellBounds, floorBounds, ceilingBounds,
+                    backWall, leftWall, rightWall, dimensionToleranceM);
             Celine3DDiagnostics.record(context, "ROOM-S25-SHELL-BOUNDS",
                     "Final attached visible-shell and floor AABBs (NOT raster acceptance)",
                     "shellWorldMinXYZ=" + shellBounds[0] + "," + shellBounds[1] + "," + shellBounds[2]
@@ -1457,6 +1512,8 @@ final class CelineRoomEnvironmentV80 {
                             + " floorRenderable=true"
                             + " floorWorldMinXYZ=" + floorBounds[0] + "," + floorBounds[1] + "," + floorBounds[2]
                             + " floorWorldMaxXYZ=" + floorBounds[3] + "," + floorBounds[4] + "," + floorBounds[5]
+                            + " ceilingWorldMinXYZ=" + ceilingBounds[0] + "," + ceilingBounds[1] + "," + ceilingBounds[2]
+                            + " ceilingWorldMaxXYZ=" + ceilingBounds[3] + "," + ceilingBounds[4] + "," + ceilingBounds[5]
                             + " frontWallDetached=true interiorTarget_m=4.4,4.2,2.65"
                             + " measuredFloorWidthDepth_m=" + floorWidthM + "," + floorDepthM
                             + " measuredCeilingWidthDepth_m=" + ceilingWidthM + "," + ceilingDepthM
@@ -1466,6 +1523,7 @@ final class CelineRoomEnvironmentV80 {
                             + ",leftX:" + leftWall[3] + ",rightX:" + rightWall[0]
                             + " observedOuterWallPlanes_m=backZ:" + backWall[5]
                             + ",leftX:" + leftWall[0] + ",rightX:" + rightWall[3]
+                            + shellRelations
                             + " nativeFloorCeilingAndWallsVerified=true AndroidFrame=UNVERIFIED");
             Celine3DDiagnostics.record(context, "ROOM-S25-SHELL-ATTACH",
                     "Native shell root and final visible renderables checked",
