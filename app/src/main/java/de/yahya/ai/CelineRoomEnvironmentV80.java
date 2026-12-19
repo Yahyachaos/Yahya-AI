@@ -161,6 +161,13 @@ final class CelineRoomEnvironmentV80 {
         }
     }
 
+    static CleanupReport floorBindingFailure(Throwable floorError,
+            java.util.function.Consumer<Throwable> diagnose) {
+        CleanupReport report = new CleanupReport(floorError);
+        report.attempt("ROOM-145", false, () -> diagnose.accept(floorError));
+        return report;
+    }
+
     static boolean recoverCachedRoom(CleanupReport report, Runnable invalidate,
             Runnable cleanup, Runnable quarantine, Runnable diagnoseCleanup,
             Runnable diagnosePrimary) {
@@ -576,6 +583,7 @@ final class CelineRoomEnvironmentV80 {
                 }
             }
             ArrayList<FilamentAsset> candidates = new ArrayList<>(ROOM_PATHS.length);
+            CleanupReport floorReport = null;
             try {
                 CelineRoomWorldContractV80 contract = CelineRoomWorldContractV80.load(context);
                 Map<String, JSONObject> exactLayout = readExactS25Layout();
@@ -662,13 +670,14 @@ final class CelineRoomEnvironmentV80 {
                 try {
                     CelineRoomSurfaceTextureV80.applyFloor(view, shell, engine);
                 } catch (Throwable floorError) {
-                    Celine3DDiagnostics.error(context, "ROOM-145",
-                            "Holzboden-Bindung FEHLER; Original-Boden unveraendert", floorError);
-                    // Floor material is part of the S25 Room visual contract, not
-                    // an optional decoration. A failed bind must never reach
-                    // ROOM-S25-READY-13 / roomBuilt=true as a false-green room.
-                    throw new IllegalStateException(
-                            "S25 floor material bind failed before Room READY", floorError);
+                    roomBuilt = false;
+                    // A partial material mutation may already have occurred.
+                    // Preserve the original failure and any diagnostic failure
+                    // in the same report used by the outer import cleanup.
+                    floorReport = floorBindingFailure(floorError,
+                            failure -> Celine3DDiagnostics.error(context, "ROOM-145",
+                                    "Holzboden-Bindung FEHLER; Room nicht READY", failure));
+                    throw floorError;
                 }
                 // S25 scene is the shell plus thirteen user-authored furniture GLBs:
                 // reject reference-photo artwork, extra laptop and candle geometry.
@@ -729,7 +738,8 @@ final class CelineRoomEnvironmentV80 {
                 return true;
             } catch (Throwable error) {
                 roomBuilt = false;
-                CleanupReport report = new CleanupReport(error);
+                CleanupReport report = floorReport != null && floorReport.primary == error
+                        ? floorReport : new CleanupReport(error);
                 lastCleanupReport = report;
                 // Auxiliary setup happens after transfer to roomAssets. Preserve
                 // the existing ownership boundary on failures before that phase.
