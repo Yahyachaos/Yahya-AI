@@ -161,6 +161,26 @@ final class CelineRoomEnvironmentV80 {
         }
     }
 
+    static void requireS25FloorCeilingPlanes(float[] floorBounds, float[] ceilingBounds,
+            double toleranceM) {
+        final double[][] expected = {
+                {-2.20, -0.10, -2.10, 2.20, 0.0, 2.10},
+                {-2.20, 2.65, -2.10, 2.20, 2.75, 2.10}
+        };
+        final float[][] observed = {floorBounds, ceilingBounds};
+        for (int slab = 0; slab < expected.length; slab++) {
+            for (int face = 0; face < 6; face++) {
+                double coordinate = observed[slab][face];
+                if (!Double.isFinite(coordinate)
+                        || Math.abs(coordinate - expected[slab][face]) > toleranceM) {
+                    throw new IllegalStateException("S25 " + (slab == 0 ? "floor" : "ceiling")
+                            + " plane mismatch face=" + face + " actual=" + coordinate
+                            + " expected=" + expected[slab][face]);
+                }
+            }
+        }
+    }
+
     static CleanupReport floorBindingFailure(Throwable floorError,
             java.util.function.Consumer<Throwable> diagnose) {
         CleanupReport report = new CleanupReport(floorError);
@@ -1378,6 +1398,8 @@ final class CelineRoomEnvironmentV80 {
                 throw new IllegalStateException(
                         "Native attached S25 floor/ceiling interior geometry mismatch");
             }
+            // Check each original plane independently: centre/span checks can mask edge drift.
+            requireS25FloorCeilingPlanes(floorBounds, ceilingBounds, dimensionToleranceM);
             // Inspect the actual post-attachment native back/left/right wall
             // planes, not only their named GLB nodes. In source room_shell.glb
             // the inner faces are back Z=+2.10, left X=-2.20, right X=+2.20.
