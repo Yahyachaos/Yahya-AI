@@ -15,7 +15,6 @@ import com.google.android.filament.gltfio.FilamentAsset;
 import com.google.android.filament.gltfio.ResourceLoader;
 
 import java.io.InputStream;
-import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.LinkedHashMap;
@@ -157,6 +156,39 @@ final class CelineRoomEnvironmentV80 {
             } catch (Throwable error) {
                 record(step, error, cleanupFailure);
                 return false;
+            }
+        }
+    }
+
+    // The pinned layout blob is exactly 6077 bytes. Read no unbounded input
+    // and do not let an InputStream close failure replace the read failure.
+    static byte[] readExactLayoutBytes(InputStream in, CleanupReport report) throws Exception {
+        Throwable primary = null;
+        try {
+            byte[] raw = new byte[6077];
+            int offset = 0;
+            while (offset < raw.length) {
+                int count = in.read(raw, offset, raw.length - offset);
+                if (count <= 0 || count > raw.length - offset) {
+                    throw new java.io.IOException("Invalid S25 layout read at byte " + offset
+                            + ": " + count);
+                }
+                offset += count;
+            }
+            if (in.read() != -1) {
+                throw new java.io.IOException("S25 layout exceeds pinned byte length");
+            }
+            return raw;
+        } catch (Exception | Error error) {
+            primary = error;
+            report.record("S25 layout read", error, false);
+            throw error;
+        } finally {
+            try {
+                in.close();
+            } catch (Exception | Error closeError) {
+                report.record("S25 layout close", closeError, false);
+                if (primary == null) throw closeError;
             }
         }
     }
@@ -657,9 +689,10 @@ final class CelineRoomEnvironmentV80 {
             }
             ArrayList<FilamentAsset> candidates = new ArrayList<>(ROOM_PATHS.length);
             CleanupReport floorReport = null;
+            CleanupReport layoutReadReport = new CleanupReport(null);
             try {
                 CelineRoomWorldContractV80 contract = CelineRoomWorldContractV80.load(context);
-                Map<String, JSONObject> exactLayout = readExactS25Layout();
+                Map<String, JSONObject> exactLayout = readExactS25Layout(layoutReadReport);
                 int exactApplied = 0;
                 int verifiedFurnitureMeshNodes = 0;
                 // Expected GLB world matrices captured from actual Filament nodes, not JSON guesses.
@@ -812,7 +845,8 @@ final class CelineRoomEnvironmentV80 {
             } catch (Throwable error) {
                 roomBuilt = false;
                 CleanupReport report = floorReport != null && floorReport.primary == error
-                        ? floorReport : new CleanupReport(error);
+                        ? floorReport : (layoutReadReport.primary == error
+                                ? layoutReadReport : new CleanupReport(error));
                 lastCleanupReport = report;
                 // Auxiliary setup happens after transfer to roomAssets. Preserve
                 // the existing ownership boundary on failures before that phase.
@@ -837,16 +871,8 @@ final class CelineRoomEnvironmentV80 {
          * Fail-closed source read. Never rewrite, clamp or normalize the S25 export.
          * The legacy yaw/scale and locked flags remain independent JSON metadata.
          */
-        private Map<String, JSONObject> readExactS25Layout() throws Exception {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream(8192);
-            try (InputStream in = context.getAssets().open(S25_LAYOUT_ASSET)) {
-                byte[] block = new byte[4096];
-                int count;
-                while ((count = in.read(block)) != -1) {
-                    if (count > 0) bytes.write(block, 0, count);
-                }
-            }
-            byte[] raw = bytes.toByteArray();
+        private Map<String, JSONObject> readExactS25Layout(CleanupReport report) throws Exception {
+            byte[] raw = readExactLayoutBytes(context.getAssets().open(S25_LAYOUT_ASSET), report);
             byte[] hash = MessageDigest.getInstance("SHA-256").digest(raw);
             StringBuilder digest = new StringBuilder(64);
             for (byte b : hash) {
