@@ -38,6 +38,24 @@ final class CelineRoomProofCeilingScopeV80 {
         }
     }
 
+    /** Run finalization even after failure, without replacing the primary error. */
+    static void runPreservingFailure(Runnable action, Runnable finalization) {
+        Throwable primary = null;
+        try {
+            action.run();
+        } catch (Throwable failure) {
+            primary = failure;
+            throw failure;
+        } finally {
+            try {
+                finalization.run();
+            } catch (Throwable later) {
+                if (primary == null) throw later;
+                if (primary != later) primary.addSuppressed(later);
+            }
+        }
+    }
+
     static void run(CeilingScene ceiling, Runnable synchronousFrame) {
         if (ceiling == null || synchronousFrame == null) {
             throw new IllegalArgumentException("S25 proof requires a ceiling and synchronous frame");
@@ -45,7 +63,7 @@ final class CelineRoomProofCeilingScopeV80 {
         if (!ceiling.isAttached()) {
             throw new IllegalStateException("S25 ceiling already absent before diagnostic frame");
         }
-        try {
+        runPreservingFailure(() -> {
             ceiling.detach();
             if (ceiling.isAttached()) {
                 throw new IllegalStateException("S25 ceiling remained attached during diagnostic frame");
@@ -54,13 +72,13 @@ final class CelineRoomProofCeilingScopeV80 {
             if (ceiling.isAttached()) {
                 throw new IllegalStateException("S25 ceiling reattached during diagnostic frame");
             }
-        } finally {
+        }, () -> {
             // Even an exception in the renderer must not leave a roofless
             // normal HOME/CALL Scene. A failed restore fails closed.
             if (!ceiling.isAttached()) ceiling.restore();
             if (!ceiling.isAttached()) {
                 throw new IllegalStateException("S25 ceiling restoration failed after diagnostic frame");
             }
-        }
+        });
     }
 }

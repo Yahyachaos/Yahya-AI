@@ -205,7 +205,7 @@ final class CelineRoomEnvironmentV80 {
                 || !state.scene.hasEntity(ceiling)) {
             throw new IllegalStateException("Real S25 ceiling absent before diagnostic topview");
         }
-        try {
+        CelineRoomProofCeilingScopeV80.runPreservingFailure(() -> {
             CelineRoomProofCeilingScopeV80.run(
                     new CelineRoomProofCeilingScopeV80.CeilingScene() {
                         @Override public boolean isAttached() {
@@ -218,7 +218,7 @@ final class CelineRoomEnvironmentV80 {
                             state.scene.addEntity(ceiling);
                         }
                     }, synchronousFrameAndCapture);
-        } finally {
+        }, () -> {
             // A failed roof restore/post-frame matrix or shell check must
             // invalidate this Room immediately. Otherwise isActive() could
             // remain true and suppress the fallback Canvas while roofless.
@@ -243,7 +243,7 @@ final class CelineRoomEnvironmentV80 {
                             });
                         }
                     });
-        }
+        });
         Celine3DDiagnostics.record(state.context, "ROOM-S25-DIAG-CEILING",
                 "Synchronous DEBUG topview bracket completed; original ceiling restored",
                 "ceilingRestored=true 13FurnitureUnchanged=true"
