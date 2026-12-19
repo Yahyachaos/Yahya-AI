@@ -120,6 +120,59 @@ final class CelineRoomEnvironmentV80 {
     private static final float FLOOR_LAMP_SPOT_INNER_RAD = 0.41887902f; // 24 degrees
     private static final float FLOOR_LAMP_SPOT_OUTER_RAD = 0.69813170f; // 40 degrees
     private static final WeakHashMap<Celine3DView, State> STATES = new WeakHashMap<>();
+    // Canonical Engine wrappers are borrowed from the view. Keep the Room
+    // rebuild block across State replacement without retaining dead engines.
+    private static final WeakHashMap<Engine, Boolean> UNCERTAIN_ROOM_CLEANUP = new WeakHashMap<>();
+
+    private static boolean hasUncertainRoomCleanup(Engine engine) {
+        synchronized (UNCERTAIN_ROOM_CLEANUP) {
+            return UNCERTAIN_ROOM_CLEANUP.containsKey(engine);
+        }
+    }
+
+    static final class CleanupReport {
+        final ArrayList<Throwable> errors = new ArrayList<>();
+        final ArrayList<String> steps = new ArrayList<>();
+        Throwable primary;
+        Throwable firstCleanupFailure;
+        boolean uncertain;
+
+        CleanupReport(Throwable primary) { this.primary = primary; }
+
+        void record(String step, Throwable error, boolean cleanupFailure) {
+            steps.add(step);
+            errors.add(error);
+            if (cleanupFailure) {
+                uncertain = true;
+                if (firstCleanupFailure == null) firstCleanupFailure = error;
+            }
+            if (primary == null) primary = error;
+            else if (primary != error) primary.addSuppressed(error);
+        }
+
+        boolean attempt(String step, boolean cleanupFailure, Runnable action) {
+            try {
+                action.run();
+                return true;
+            } catch (Throwable error) {
+                record(step, error, cleanupFailure);
+                return false;
+            }
+        }
+    }
+
+    static boolean recoverCachedRoom(CleanupReport report, Runnable invalidate,
+            Runnable cleanup, Runnable quarantine, Runnable diagnoseCleanup,
+            Runnable diagnosePrimary) {
+        invalidate.run();
+        report.attempt("cached cleanup", true, cleanup);
+        if (report.uncertain) {
+            quarantine.run();
+            report.attempt("ROOM-198", false, diagnoseCleanup);
+        }
+        report.attempt("ROOM-199", false, diagnosePrimary);
+        return false;
+    }
 
     static final class SeatAnchor {
         final float centerX;
@@ -359,6 +412,8 @@ final class CelineRoomEnvironmentV80 {
         int floorLampLightEntity;
         boolean floorLampLightEnabled;
         boolean failureLogged;
+        private boolean cleanupUncertain;
+        private CleanupReport lastCleanupReport;
         // Read by Android Canvas/UI while gltfio imports run on the Filament owner.
         // Do not lock a multi-second native ResourceLoader transaction from onDraw.
         // Publish true only after the entire Room (including lights/materials) is ready.
@@ -453,21 +508,26 @@ final class CelineRoomEnvironmentV80 {
         }
 
         synchronized boolean ensureBuilt() {
+            if (hasUncertainRoomCleanup(engine)) {
+                roomBuilt = false;
+                return false;
+            }
             if (isBuilt()) {
                 try {
                     verifyCachedS25WorldMatrices();
                     return true;
                 } catch (Throwable cachedError) {
-                    Celine3DDiagnostics.error(context, "ROOM-199",
-                            "S25 cached shell or furniture changed after original import; Canvas fallback",
-                            cachedError);
-                    try { destroyRoom(); }
-                    catch (Throwable cleanupError) {
-                        roomBuilt = false;
-                        Celine3DDiagnostics.error(context, "ROOM-198",
-                                "S25 cached room cleanup after transform drift failed", cleanupError);
-                    }
-                    return false;
+                    roomBuilt = false;
+                    CleanupReport report = new CleanupReport(cachedError);
+                    lastCleanupReport = report;
+                    return recoverCachedRoom(report, () -> roomBuilt = false,
+                            () -> destroyRoom(report), this::quarantineRoomCleanup,
+                            () -> Celine3DDiagnostics.error(context, "ROOM-198",
+                                    "S25 cached room cleanup after transform drift failed",
+                                    report.firstCleanupFailure),
+                            () -> Celine3DDiagnostics.error(context, "ROOM-199",
+                                    "S25 cached shell or furniture changed after original import; Canvas fallback",
+                                    cachedError));
                 }
             }
             ArrayList<FilamentAsset> candidates = new ArrayList<>();
@@ -1601,7 +1661,40 @@ final class CelineRoomEnvironmentV80 {
             return true;
         }
 
+        private void quarantineRoomCleanup() {
+            roomBuilt = false;
+            cleanupUncertain = true;
+            synchronized (UNCERTAIN_ROOM_CLEANUP) {
+                UNCERTAIN_ROOM_CLEANUP.put(engine, Boolean.TRUE);
+            }
+        }
+
         synchronized void destroyRoom() {
+            roomBuilt = false;
+            if (cleanupUncertain) return; // No blind retry on this failed State.
+            CleanupReport report = new CleanupReport(null);
+            lastCleanupReport = report;
+            report.attempt("room cleanup", true, () -> destroyRoom(report));
+            if (report.uncertain) {
+                quarantineRoomCleanup();
+                report.attempt("ROOM-198", false,
+                        () -> Celine3DDiagnostics.error(context, "ROOM-198",
+                                "Filament-Raum Cleanup FEHLER", report.firstCleanupFailure));
+            }
+        }
+
+        private void cleanupLight(int entity, CleanupReport report) {
+            if (entity == 0) return;
+            if (!report.attempt("light detach " + entity, true, () -> {
+                scene.removeEntity(entity);
+                if (scene.hasEntity(entity)) throw new IllegalStateException("Room light still attached");
+            })) return;
+            if (!report.attempt("light component " + entity, true,
+                    () -> engine.getLightManager().destroy(entity))) return;
+            report.attempt("light entity " + entity, true, () -> EntityManager.get().destroy(entity));
+        }
+
+        private void destroyRoom(CleanupReport report) {
             // Stop Canvas/interaction readers before releasing owner-thread Filament state.
             roomBuilt = false;
             ArrayList<FilamentAsset> current = new ArrayList<>(roomAssets);
@@ -1618,82 +1711,41 @@ final class CelineRoomEnvironmentV80 {
             warmFloorFillLightEntity = 0;
             floorLampLightEntity = 0;
             floorLampLightEnabled = false;
-            // A failing optional room overlay/texture release must never prevent
-            // the real S25 shell and thirteen furniture GLBs from being detached.
-            Throwable firstAuxiliaryCleanupFailure = null;
-            try { CelineRoomForegroundPlantV80.releaseCandleOnly(view); }
-            catch (Throwable auxiliaryError) {
-                if (firstAuxiliaryCleanupFailure == null) firstAuxiliaryCleanupFailure = auxiliaryError;
-            }
-            try { CelineRoomForegroundLaptopV80.release(view); }
-            catch (Throwable auxiliaryError) {
-                if (firstAuxiliaryCleanupFailure == null) firstAuxiliaryCleanupFailure = auxiliaryError;
-            }
-            try { CelineRoomReferenceLeftArtworkV80.release(view, engine); }
-            catch (Throwable auxiliaryError) {
-                if (firstAuxiliaryCleanupFailure == null) firstAuxiliaryCleanupFailure = auxiliaryError;
-            }
-            try { CelineRoomReferenceArtworkV80.release(view, engine); }
-            catch (Throwable auxiliaryError) {
-                if (firstAuxiliaryCleanupFailure == null) firstAuxiliaryCleanupFailure = auxiliaryError;
-            }
-            try { CelineRoomWindowTextureV80.release(view, engine); }
-            catch (Throwable auxiliaryError) {
-                if (firstAuxiliaryCleanupFailure == null) firstAuxiliaryCleanupFailure = auxiliaryError;
-            }
-            try { CelineRoomSurfaceTextureV80.release(view, engine); }
-            catch (Throwable auxiliaryError) {
-                if (firstAuxiliaryCleanupFailure == null) firstAuxiliaryCleanupFailure = auxiliaryError;
-            }
-            if (firstAuxiliaryCleanupFailure != null) {
-                try {
-                    Celine3DDiagnostics.error(context, "ROOM-198",
-                            "Auxiliary Room cleanup failed; GLB cleanup continues",
-                            firstAuxiliaryCleanupFailure);
-                } catch (Throwable ignored) {
-                    // Diagnostic failure must not strand the imported GLB assets.
-                }
-            }
+            // Retain every directly observed failure, even when the primary
+            // Throwable has suppression disabled. Legacy helper-internal failures
+            // are not observable through their existing void APIs.
+            report.attempt("candle release", true, () -> CelineRoomForegroundPlantV80.releaseCandleOnly(view));
+            report.attempt("laptop release", true, () -> CelineRoomForegroundLaptopV80.release(view));
+            report.attempt("left artwork release", true, () -> CelineRoomReferenceLeftArtworkV80.release(view, engine));
+            report.attempt("artwork release", true, () -> CelineRoomReferenceArtworkV80.release(view, engine));
+            report.attempt("window texture release", true, () -> CelineRoomWindowTextureV80.release(view, engine));
+            report.attempt("surface texture release", true, () -> CelineRoomSurfaceTextureV80.release(view, engine));
             if (current.isEmpty() && roomKeyLight == 0 && floorFillLight == 0 && lampLight == 0) return;
-            try {
-                if (roomKeyLight != 0) {
-                    try { scene.removeEntity(roomKeyLight); } catch (Throwable ignored) {}
-                    try { engine.getLightManager().destroy(roomKeyLight); } catch (Throwable ignored) {}
-                    try { EntityManager.get().destroy(roomKeyLight); } catch (Throwable ignored) {}
+            cleanupLight(roomKeyLight, report);
+            cleanupLight(floorFillLight, report);
+            cleanupLight(lampLight, report);
+            for (FilamentAsset asset : current) {
+                int[] entities;
+                try {
+                    entities = asset.getEntities();
+                } catch (Throwable error) {
+                    report.record("asset membership", error, true);
+                    // Unknown membership: no further potentially dependent asset destruction.
+                    break;
                 }
-                if (floorFillLight != 0) {
-                    try { scene.removeEntity(floorFillLight); } catch (Throwable ignored) {}
-                    try { engine.getLightManager().destroy(floorFillLight); } catch (Throwable ignored) {}
-                    try { EntityManager.get().destroy(floorFillLight); } catch (Throwable ignored) {}
+                boolean detached = true;
+                for (int entity : entities) {
+                    if (!report.attempt("asset detach " + entity, true, () -> {
+                        scene.removeEntity(entity);
+                        if (scene.hasEntity(entity)) throw new IllegalStateException("Room entity still attached");
+                    })) detached = false;
                 }
-                if (lampLight != 0) {
-                    try { scene.removeEntity(lampLight); } catch (Throwable ignored) {}
-                    try { engine.getLightManager().destroy(lampLight); } catch (Throwable ignored) {}
-                    try { EntityManager.get().destroy(lampLight); } catch (Throwable ignored) {}
-                }
-                // A faulty GLB teardown must not strand later room partitions.
-                // Scene membership is removed first for every furniture/shell entity.
-                Throwable firstAssetCleanupFailure = null;
-                for (FilamentAsset asset : current) {
-                    for (int entity : asset.getEntities()) {
-                        try { scene.removeEntity(entity); } catch (Throwable ignored) {}
-                    }
-                    try {
-                        assetLoader.destroyAsset(asset);
-                    } catch (Throwable assetError) {
-                        if (firstAssetCleanupFailure == null) firstAssetCleanupFailure = assetError;
-                    }
-                }
-                if (firstAssetCleanupFailure != null) {
-                    Celine3DDiagnostics.error(context, "ROOM-198",
-                            "GLB teardown partial failure; all partitions attempted",
-                            firstAssetCleanupFailure);
-                }
-                Celine3DDiagnostics.record(context, "ROOM-130",
-                        "Filament-Raum freigegeben", "detach lifecycle cleanup partitions=" + current.size());
-            } catch (Throwable error) {
-                Celine3DDiagnostics.error(context, "ROOM-198",
-                        "Filament-Raum Cleanup FEHLER", error);
+                if (!detached) break;
+                if (!report.attempt("asset destroy", true, () -> assetLoader.destroyAsset(asset))) break;
+            }
+            if (!report.uncertain) {
+                report.attempt("ROOM-130", false, () -> Celine3DDiagnostics.record(context, "ROOM-130",
+                        "Filament-Raum freigegeben", "detach lifecycle cleanup partitions=" + current.size()));
             }
         }
     }
