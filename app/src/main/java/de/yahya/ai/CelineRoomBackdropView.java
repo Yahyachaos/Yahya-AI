@@ -46,17 +46,24 @@ final class CelineRoomBackdropView extends View {
 
     @Override protected void onDetachedFromWindow() {
         ++roomRequestGeneration; // Discard Room work requested by an old attachment.
-        Celine3DView threeD = findSibling3D();
-        if (threeD != null) CelineRoomEnvironmentV80.release(threeD);
-        super.onDetachedFromWindow();
+        runRoomLifecycle(true, () -> {
+            Celine3DView threeD = findSibling3D();
+            if (threeD != null) CelineRoomEnvironmentV80.release(threeD);
+        }, super::onDetachedFromWindow);
     }
 
     void setSeatedCallMode(boolean seatedCallMode) {
-        if (this.seatedCallMode == seatedCallMode) return;
-        this.seatedCallMode = seatedCallMode;
-        Celine3DView threeD = findSibling3D();
-        if (threeD != null && isAttachedToWindow()) activateRecoveryRoom(threeD);
-        invalidate();
+        runRoomLifecycle(this.seatedCallMode != seatedCallMode, () -> {
+            this.seatedCallMode = seatedCallMode;
+            Celine3DView threeD = findSibling3D();
+            if (threeD != null && isAttachedToWindow()) activateRecoveryRoom(threeD);
+        }, this::invalidate);
+    }
+
+    // Lifecycle finalization must run even when synchronous Room work throws.
+    // An unchanged mode remains a no-op; this is not a resource ownership check.
+    static void runRoomLifecycle(boolean changed, Runnable action, Runnable finalization) {
+        if (changed) CelineRoomProofCeilingScopeV80.runPreservingFailure(action, finalization);
     }
 
     private void activateRecoveryRoom(Celine3DView threeD) {
@@ -65,14 +72,35 @@ final class CelineRoomBackdropView extends View {
         // The whole gltfio import, material setup, scene writes and layout
         // contract execute on the adopted Engine owner, never on the UI thread.
         // Existing hardware devices retain the previous UI-thread owner.
-        threeD.dispatchFilamentWork(() -> {
-            if (request != roomRequestGeneration) return;
-            if (!CelineRoomEnvironmentV80.ensure(context, threeD)) return;
-            CelineRoomReferenceLayoutV80.ensure(threeD);
-            post(() -> {
-                if (request == roomRequestGeneration && isAttachedToWindow()) invalidate();
-            });
-        });
+        threeD.dispatchFilamentWork(() -> runRoomRequest(
+                () -> request == roomRequestGeneration,
+                () -> CelineRoomEnvironmentV80.ensure(context, threeD),
+                () -> CelineRoomReferenceLayoutV80.ensure(threeD),
+                () -> CelineRoomEnvironmentV80.release(threeD),
+                () -> post(() -> {
+                    if (request == roomRequestGeneration && isAttachedToWindow()) invalidate();
+                })));
+    }
+
+    // Keep request freshness separate from native resource ownership. A superseded
+    // successful import must not activate layout for its obsolete request.
+    static void runRoomRequest(java.util.function.BooleanSupplier current,
+            java.util.function.BooleanSupplier ensureRoom,
+            java.util.function.BooleanSupplier ensureLayout,
+            Runnable releaseRoom, Runnable redraw) {
+        if (!current.getAsBoolean()) return;
+        if (!ensureRoom.getAsBoolean()) {
+            redraw.run();
+            return;
+        }
+        if (!current.getAsBoolean()) return;
+        if (!ensureLayout.getAsBoolean()) {
+            // A release exception must not skip the generation-guarded redraw.
+            // Preserve the original release failure if scheduling also throws.
+            CelineRoomProofCeilingScopeV80.runPreservingFailure(releaseRoom, redraw);
+            return;
+        }
+        redraw.run();
     }
 
     @Override protected void onDraw(Canvas canvas) {
