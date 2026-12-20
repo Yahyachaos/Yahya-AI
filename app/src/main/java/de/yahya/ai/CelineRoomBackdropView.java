@@ -46,17 +46,24 @@ final class CelineRoomBackdropView extends View {
 
     @Override protected void onDetachedFromWindow() {
         ++roomRequestGeneration; // Discard Room work requested by an old attachment.
-        Celine3DView threeD = findSibling3D();
-        if (threeD != null) CelineRoomEnvironmentV80.release(threeD);
-        super.onDetachedFromWindow();
+        runRoomLifecycle(true, () -> {
+            Celine3DView threeD = findSibling3D();
+            if (threeD != null) CelineRoomEnvironmentV80.release(threeD);
+        }, super::onDetachedFromWindow);
     }
 
     void setSeatedCallMode(boolean seatedCallMode) {
-        if (this.seatedCallMode == seatedCallMode) return;
-        this.seatedCallMode = seatedCallMode;
-        Celine3DView threeD = findSibling3D();
-        if (threeD != null && isAttachedToWindow()) activateRecoveryRoom(threeD);
-        invalidate();
+        runRoomLifecycle(this.seatedCallMode != seatedCallMode, () -> {
+            this.seatedCallMode = seatedCallMode;
+            Celine3DView threeD = findSibling3D();
+            if (threeD != null && isAttachedToWindow()) activateRecoveryRoom(threeD);
+        }, this::invalidate);
+    }
+
+    // Lifecycle finalization must run even when synchronous Room work throws.
+    // An unchanged mode remains a no-op; this is not a resource ownership check.
+    static void runRoomLifecycle(boolean changed, Runnable action, Runnable finalization) {
+        if (changed) CelineRoomProofCeilingScopeV80.runPreservingFailure(action, finalization);
     }
 
     private void activateRecoveryRoom(Celine3DView threeD) {
