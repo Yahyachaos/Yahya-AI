@@ -351,6 +351,24 @@ final class CelineRoomEnvironmentV80 {
         measured.append(' ').append(name).append("_m=").append(actual);
     }
 
+    // Retain the canonical target, not a tolerated initial readback error.
+    static float[] expectedRoomWorld(float[] wrapper, float[] originalWorld) {
+        float[] expected = new float[16];
+        Matrix.multiplyMM(expected, 0, wrapper, 0, originalWorld, 0);
+        return expected;
+    }
+
+    static float roomWorldMatrixDelta(float[] actual, float[] expected) {
+        float worst = 0f;
+        for (int i = 0; i < 16; i++) {
+            if (!Float.isFinite(actual[i]) || !Float.isFinite(expected[i])) {
+                throw new IllegalStateException("Nonfinite S25 attached GLB node");
+            }
+            worst = Math.max(worst, Math.abs(actual[i] - expected[i]));
+        }
+        return worst;
+    }
+
     // Resolve the current mesh transform on the Filament owner for each read.
     // A nonzero handle is necessary, not a proof of native ownership or lifetime.
     static float[] readCheckedRoomMeshWorld(int entity, String id,
@@ -739,7 +757,7 @@ final class CelineRoomEnvironmentV80 {
         // Called ONLY on the Filament owner by ensureBuilt(). Scene membership
         // alone cannot detect a relocated or rescaled yet still attached GLB.
         // On cached activation compare every root and descendant mesh against
-        // the exact matrices verified during the original canonical import.
+        // the canonical targets verified during the original import, not rebased observations.
         // Fail closed; do not rewrite a user's transform to silence the error.
         private void verifyCachedS25WorldMatrices() {
             if (builtS25RootWorlds.size() != S25_IDS.length
@@ -837,7 +855,7 @@ final class CelineRoomEnvironmentV80 {
                 Map<String, JSONObject> exactLayout = readExactS25Layout(layoutReadReport);
                 int exactApplied = 0;
                 int verifiedFurnitureMeshNodes = 0;
-                // Expected GLB world matrices captured from actual Filament nodes, not JSON guesses.
+                // Canonical world targets computed from the authored wrapper and original GLB nodes.
                 Map<Integer, float[]> expectedS25Roots = new LinkedHashMap<>();
                 Map<Integer, float[]> expectedS25Meshes = new LinkedHashMap<>();
                 Map<Integer, String> expectedS25RootIds = new LinkedHashMap<>();
@@ -1180,7 +1198,7 @@ final class CelineRoomEnvironmentV80 {
                         + id + " deltaMeters=" + authoredXYZError);
             }
             if (expectedS25Roots.put(part.getRoot(),
-                    transforms.getWorldTransform(root, new float[16])) != null) {
+                    expectedRoomWorld(wrapper, originalRootWorld)) != null) {
                 throw new IllegalStateException("Duplicate Filament furniture root entity: " + id);
             }
             if (expectedS25RootIds.put(part.getRoot(), id) != null) {
@@ -1194,8 +1212,7 @@ final class CelineRoomEnvironmentV80 {
                 float[] observedMeshWorld = readCheckedRoomMeshWorld(mesh.getKey(), id,
                         transforms::getInstance,
                         handle -> transforms.getWorldTransform(handle, new float[16]));
-                float[] expectedMeshWorld = new float[16];
-                Matrix.multiplyMM(expectedMeshWorld, 0, wrapper, 0, mesh.getValue(), 0);
+                float[] expectedMeshWorld = expectedRoomWorld(wrapper, mesh.getValue());
                 for (int axis = 0; axis < 16; axis++) {
                     if (!Float.isFinite(observedMeshWorld[axis])
                             || !Float.isFinite(expectedMeshWorld[axis])) {
@@ -1204,7 +1221,7 @@ final class CelineRoomEnvironmentV80 {
                     meshWorst = Math.max(meshWorst,
                             Math.abs(observedMeshWorld[axis] - expectedMeshWorld[axis]));
                 }
-                if (expectedS25Meshes.put(mesh.getKey(), observedMeshWorld) != null
+                if (expectedS25Meshes.put(mesh.getKey(), expectedMeshWorld) != null
                         || expectedS25MeshIds.put(mesh.getKey(), id) != null) {
                     throw new IllegalStateException("Duplicate S25 renderable entity: " + id);
                 }
@@ -1266,12 +1283,7 @@ final class CelineRoomEnvironmentV80 {
                     throw new IllegalStateException("Detached S25 scene node " + node.getKey());
                 }
                 float[] actual = transforms.getWorldTransform(instance, new float[16]);
-                for (int i = 0; i < 16; i++) {
-                    if (!Float.isFinite(actual[i]) || !Float.isFinite(node.getValue()[i])) {
-                        throw new IllegalStateException("Nonfinite S25 attached GLB node");
-                    }
-                    worst = Math.max(worst, Math.abs(actual[i] - node.getValue()[i]));
-                }
+                worst = Math.max(worst, roomWorldMatrixDelta(actual, node.getValue()));
             }
             if (worst > 0.0001f) {
                 throw new IllegalStateException("S25 post-attach node movement mismatch: " + worst);
