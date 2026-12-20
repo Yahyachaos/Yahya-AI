@@ -31,7 +31,7 @@ final class CelineRoomReferenceLayoutV80 {
 
     static boolean ensure(Celine3DView view) {
         if (view == null) return false;
-        try {
+        return activateLayout(() -> {
             Object state = roomState(view);
             if (state == null) {
                 throw new IllegalStateException("Room state missing after native build");
@@ -98,11 +98,7 @@ final class CelineRoomReferenceLayoutV80 {
             // Deliberately no transforms or materials here. The 14 partition exports already own the
             // clean source-fidelity baseline. The previous window-anchor correction was visually
             // regressive and remains discarded; furniture is solved later as one coherent batch.
-            synchronized (APPLIED) {
-                APPLIED.put(view, window);
-            }
-
-            Celine3DDiagnostics.record(view.getContext(), "ROOM-150",
+            return publishAppliedAfterDiagnostic(() -> Celine3DDiagnostics.record(view.getContext(), "ROOM-150",
                     "Partitionierter Clean-Architecture-Owner aktiv",
                     "authority=YahyaAI_Raumlayout_FINAL_2026-10-31.json"
                             + " shell=sourceExact440x420x265"
@@ -112,13 +108,33 @@ final class CelineRoomReferenceLayoutV80 {
                             + " windowTransformOverride=false"
                             + " furnitureTransformOverride=false"
                             + " mirrorMaterialOverride=false"
-                            + " sourceGLBsMutated=false");
-            return true;
+                            + " sourceGLBsMutated=false"), () -> {
+                synchronized (APPLIED) {
+                    APPLIED.put(view, window);
+                }
+            });
+        }, report -> Celine3DDiagnostics.error(view.getContext(), "ROOM-159",
+                "Referenz-Solverlayout FEHLER", report.primary));
+    }
+
+    // ROOM-159 diagnostics cannot prevent the caller's release/Canvas fallback.
+    static boolean activateLayout(java.util.concurrent.Callable<Boolean> activation,
+            java.util.function.Consumer<CelineRoomEnvironmentV80.CleanupReport> diagnose) {
+        try {
+            return activation.call();
         } catch (Throwable error) {
-            Celine3DDiagnostics.error(view.getContext(), "ROOM-159",
-                    "Referenz-Solverlayout FEHLER", error);
+            CelineRoomEnvironmentV80.CleanupReport report =
+                    new CelineRoomEnvironmentV80.CleanupReport(error);
+            report.attempt("ROOM-159", false, () -> diagnose.accept(report));
             return false;
         }
+    }
+
+    // A propagating success-diagnostic failure must not publish a new APPLIED entry.
+    static boolean publishAppliedAfterDiagnostic(Runnable diagnose, Runnable publish) {
+        diagnose.run();
+        publish.run();
+        return true;
     }
 
     // Exact S25 JSON instance order, mapping only the legacy "back" ID to
