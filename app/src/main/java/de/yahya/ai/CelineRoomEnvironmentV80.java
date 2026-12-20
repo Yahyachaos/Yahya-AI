@@ -351,6 +351,19 @@ final class CelineRoomEnvironmentV80 {
         measured.append(' ').append(name).append("_m=").append(actual);
     }
 
+    // Resolve the current mesh transform on the Filament owner for each read.
+    // A nonzero handle is necessary, not a proof of native ownership or lifetime.
+    static float[] readCheckedRoomMeshWorld(int entity, String id,
+            java.util.function.IntUnaryOperator resolve,
+            java.util.function.IntFunction<float[]> getter) {
+        int instance = resolve.applyAsInt(entity);
+        if (instance == 0) {
+            throw new IllegalStateException("S25 renderable has no transform: " + id
+                    + " entity=" + entity);
+        }
+        return getter.apply(instance);
+    }
+
     // Resolve the current component on the owner immediately before its Box getter.
     // A nonzero instance is necessary, not a proof of native ownership or lifetime.
     static <B> B readCheckedRoomBox(int entity, int instance,
@@ -1104,12 +1117,9 @@ final class CelineRoomEnvironmentV80 {
             Map<Integer, float[]> originalMeshWorlds = new LinkedHashMap<>();
             for (int entity : part.getEntities()) {
                 if (!meshManager.hasComponent(entity)) continue;
-                int meshTransform = transforms.getInstance(entity);
-                if (meshTransform == 0) {
-                    throw new IllegalStateException("S25 renderable has no transform: " + id);
-                }
-                originalMeshWorlds.put(entity,
-                        transforms.getWorldTransform(meshTransform, new float[16]));
+                originalMeshWorlds.put(entity, readCheckedRoomMeshWorld(entity, id,
+                        transforms::getInstance,
+                        handle -> transforms.getWorldTransform(handle, new float[16])));
             }
             if (originalMeshWorlds.isEmpty()) {
                 throw new IllegalStateException("S25 furniture GLB has no renderables: " + id);
@@ -1181,9 +1191,9 @@ final class CelineRoomEnvironmentV80 {
             // not just a successfully written but visually unused root matrix.
             float meshWorst = 0f;
             for (Map.Entry<Integer, float[]> mesh : originalMeshWorlds.entrySet()) {
-                int meshTransform = transforms.getInstance(mesh.getKey());
-                float[] observedMeshWorld = transforms.getWorldTransform(
-                        meshTransform, new float[16]);
+                float[] observedMeshWorld = readCheckedRoomMeshWorld(mesh.getKey(), id,
+                        transforms::getInstance,
+                        handle -> transforms.getWorldTransform(handle, new float[16]));
                 float[] expectedMeshWorld = new float[16];
                 Matrix.multiplyMM(expectedMeshWorld, 0, wrapper, 0, mesh.getValue(), 0);
                 for (int axis = 0; axis < 16; axis++) {
