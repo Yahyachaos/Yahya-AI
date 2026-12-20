@@ -593,14 +593,19 @@ final class CelineRoomEnvironmentV80 {
         return null;
     }
 
+    // Both Room activation entry points are synchronous on the Filament owner.
+    // Never queue a second import without the Backdrop request/attachment guard.
+    static boolean runOwnerRoomEntry(boolean owner, java.util.function.BooleanSupplier activation) {
+        return owner && activation.getAsBoolean();
+    }
+
     static boolean ensure(Context context, Celine3DView view) {
         if (context == null || view == null) return false;
-        // Main-thread attachment callbacks must not enter the worker-owned gltfio.
-        // This dispatch never blocks UI and does not claim Room built until proven.
-        if (!view.isFilamentOwnerThread()) {
-            view.dispatchFilamentWork(() -> ensure(context, view));
-            return false;
-        }
+        return runOwnerRoomEntry(view.isFilamentOwnerThread(),
+                () -> ensureOnOwner(context, view));
+    }
+
+    private static boolean ensureOnOwner(Context context, Celine3DView view) {
         State state = getOrCreateRoomState(STATES, view,
                 () -> new State(context.getApplicationContext(), view),
                 report -> Celine3DDiagnostics.error(context, "ROOM-199",

@@ -31,6 +31,11 @@ final class CelineRoomReferenceLayoutV80 {
 
     static boolean ensure(Celine3DView view) {
         if (view == null) return false;
+        return CelineRoomEnvironmentV80.runOwnerRoomEntry(view.isFilamentOwnerThread(),
+                () -> ensureOnOwner(view));
+    }
+
+    private static boolean ensureOnOwner(Celine3DView view) {
         return activateLayout(() -> {
             Object state = roomState(view);
             if (state == null) {
