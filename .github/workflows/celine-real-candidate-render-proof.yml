@@ -229,12 +229,12 @@ jobs:
             bash ci/celine-camera-zoom-emulator-proof.sh;
             bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb;
             if [[ "$ROOM_EXACT_BASELINE" == true ]]; then
-              pkgpath="$(adb shell pm path de.yahya.ai | tr -d "\r")";
-              [[ "$pkgpath" == package:*/base.apk ]];
-              test "$(printf "%s\n" "$pkgpath" | wc -l)" -eq 1;
-              adb pull "${pkgpath#package:}" ci-apk/installed-base.apk;
-              echo "17dfd223970e6e7bd5129b0d5967dff3e5f8f3b2d7d77f07ff5f921f5df2d60a  ci-apk/installed-base.apk" | sha256sum -c -;
-              sha256sum ci-apk/installed-base.apk > room-baseline-installed-apk.sha256;
+            pkgpath="$(adb shell pm path de.yahya.ai | tr -d "\r")";
+            [[ "$pkgpath" == package:*/base.apk ]];
+            test "$(printf "%s\n" "$pkgpath" | wc -l)" -eq 1;
+            adb pull "${pkgpath#package:}" ci-apk/installed-base.apk;
+            echo "17dfd223970e6e7bd5129b0d5967dff3e5f8f3b2d7d77f07ff5f921f5df2d60a  ci-apk/installed-base.apk" | sha256sum -c -;
+            sha256sum ci-apk/installed-base.apk > room-baseline-installed-apk.sha256;
             fi'
 
       - name: Require captured S25 native baseline evidence (not a visual acceptance decision)
