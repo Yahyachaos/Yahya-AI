@@ -57,6 +57,11 @@ on:
         description: 'Exact PR branch head to prove'
         required: true
         type: string
+      room_exact_baseline:
+        description: 'Pinned S25 native baseline diagnostic (API 29 + 35; not full room acceptance)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -78,6 +83,13 @@ jobs:
       contains(github.event.pull_request.body, '[run-real-candidate-proof]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      EXPECTED_EMULATOR_API: ${{ matrix.api-level }}
+      ROOM_EXACT_BASELINE: ${{ inputs.room_exact_baseline }}
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: ${{ fromJSON(inputs.room_exact_baseline && '[29,35]' || '[35]') }}
     steps:
       - name: Checkout exact proof head with Git LFS
         uses: actions/checkout@v4
@@ -85,6 +97,17 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || github.event.pull_request.head.sha }}
           fetch-depth: 0
           lfs: true
+
+      - name: Validate explicitly requested frozen Room checkout
+        if: inputs.room_exact_baseline
+        env:
+          REQUESTED_SHA: ${{ inputs.target_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$REQUESTED_SHA" = d9e9c0035e9e3d3f3b0454a56b78411078d10c21
+          test "$(git rev-parse HEAD)" = "$REQUESTED_SHA"
+          test "$(bash ci/celine-runtime-fingerprint.sh HEAD)" = c6acc1ac4ec728203fe9101bf54345e07ff39628da9034a3000bb616ae49ae3f
 
       - name: Verify canonical Celine source
         run: bash ci/verify-celine-source.sh
@@ -133,6 +156,7 @@ jobs:
           echo "candidate_sha256=$(sha256sum morph-proof/celine_v79_candidate.glb | awk '{print $1}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Locate exact runtime-fingerprint Android Build artifact
+        if: ${{ !inputs.room_exact_baseline }}
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
@@ -141,6 +165,7 @@ jobs:
         run: bash ci/celine-find-runtime-apk.sh
 
       - name: Download runtime-equivalent APK only
+        if: ${{ !inputs.room_exact_baseline }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.source.outputs.run_id }}
@@ -154,6 +179,25 @@ jobs:
           echo "runtime_fingerprint=${{ steps.source.outputs.runtime_fingerprint }}" | tee real-candidate-runtime-fingerprint.txt
           echo "android_build_run=${{ steps.source.outputs.run_id }}" | tee -a real-candidate-runtime-fingerprint.txt
           echo "android_build_sha=${{ steps.source.outputs.source_sha }}" | tee -a real-candidate-runtime-fingerprint.txt
+
+      - name: Obtain verified exact S25 baseline APK by immutable artifact ID
+        if: inputs.room_exact_baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API_LEVEL: ${{ matrix.api-level }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-apk
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/50585221971" | jq -e '.id == 50585221971 and .run_attempt == 2 and .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/50585221971/artifacts?per_page=100" | jq -e '[.artifacts[] | select(.id == 17711765576 and .name == "yahya-ai-debug" and .expired == false and .digest == "sha256:e5d909066b868c17cc69070afde0a2e2372e10e7df36e1fea0cd9d95fc584f84")] | length == 1' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/17711765576/zip" > ci-apk/pinned.zip
+          echo "e5d909066b868c17cc69070afde0a2e2372e10e7df36e1fea0cd9d95fc584f84  ci-apk/pinned.zip" | sha256sum -c -
+          test "$(unzip -Z1 ci-apk/pinned.zip)" = app-debug.apk
+          unzip -p ci-apk/pinned.zip app-debug.apk > ci-apk/app-debug.apk
+          echo "17dfd223970e6e7bd5129b0d5967dff3e5f8f3b2d7d77f07ff5f921f5df2d60a  ci-apk/app-debug.apk" | sha256sum -c -
+          sha256sum ci-apk/app-debug.apk | tee real-candidate-apk.sha256
+          printf '%s\n' "runtime_fingerprint=c6acc1ac4ec728203fe9101bf54345e07ff39628da9034a3000bb616ae49ae3f" "android_build_run=50585221971" "android_build_attempt=2" "android_build_sha=d9e9c0035e9e3d3f3b0454a56b78411078d10c21" "debug_artifact_id=17711765576" "emulator_api=$API_LEVEL" "scope=ROOM_BASELINE_DIAGNOSTIC_NOT_FULL_VISUAL_ACCEPTANCE" > real-candidate-runtime-fingerprint.txt
 
       - name: Reuse runner-preinstalled Android SDK (setup-android v3 legacy tools fails)
         shell: bash
@@ -172,19 +216,51 @@ jobs:
       - name: Boot emulator and prove v79 facial runtime lifecycle, zoom and mandatory views
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 35
+          api-level: ${{ matrix.api-level }}
           arch: x86_64
           profile: pixel_2
           target: default
           disable-animations: true
           emulator-options: -no-window -gpu angle_indirect -noaudio -no-boot-anim -camera-back none -camera-front none -no-metrics
-          script: timeout 300s bash -lc 'bash ci/celine-real-candidate-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb && bash ci/celine-camera-zoom-emulator-proof.sh && bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb'
+          script: >-
+            timeout 300s bash -lc 'set -euo pipefail;
+            if [[ "$ROOM_EXACT_BASELINE" == true ]]; then test "$(adb shell getprop ro.build.version.sdk | tr -d "\r")" = "$EXPECTED_EMULATOR_API"; fi;
+            bash ci/celine-real-candidate-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb;
+            bash ci/celine-camera-zoom-emulator-proof.sh;
+            bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb;
+            if [[ "$ROOM_EXACT_BASELINE" == true ]]; then
+              pkgpath="$(adb shell pm path de.yahya.ai | tr -d "\r")";
+              [[ "$pkgpath" == package:*/base.apk ]];
+              test "$(printf "%s\n" "$pkgpath" | wc -l)" -eq 1;
+              adb pull "${pkgpath#package:}" ci-apk/installed-base.apk;
+              echo "17dfd223970e6e7bd5129b0d5967dff3e5f8f3b2d7d77f07ff5f921f5df2d60a  ci-apk/installed-base.apk" | sha256sum -c -;
+              sha256sum ci-apk/installed-base.apk > room-baseline-installed-apk.sha256;
+            fi'
+
+      - name: Require captured S25 native baseline evidence (not a visual acceptance decision)
+        if: ${{ always() && inputs.room_exact_baseline }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'ROOM_VISUAL_ACCEPTANCE=UNVERIFIED' 'TOPVIEW=NOT_CAPTURED_BY_BASELINE' 'G2.3=PAUSED' > room-baseline-scope.txt
+          for name in real-candidate-home.png real-candidate-call.png real-candidate-home-return.png real-candidate-home.xml real-candidate-call.xml real-candidate-home-return.xml real-candidate-logcat-final.txt real-candidate-apk.sha256 real-candidate-runtime-fingerprint.txt room-baseline-installed-apk.sha256; do
+            test -s "$name" || { echo "Missing required baseline evidence: $name"; exit 1; }
+          done
+          # Marker presence is only a prerequisite for manual and independent numeric inspection.
+          for marker in ROOM-S25-READY-13 ROOM-S25-READY-MATRIX ROOM-S25-READY-MESH ROOM-S25-READY-BOUNDS ROOM-S25-SHELL-BOUNDS; do
+            grep -Fq "$marker" real-candidate-logcat-final.txt || { echo "Missing native evidence marker: $marker"; exit 1; }
+          done
+          grep -F 'ROOM-145' real-candidate-logcat-final.txt | grep -F 'Warmes Holzboden-PBR aktiv' >/dev/null
+          if grep -Eq 'ROOM-159|ROOM-199|Holzboden-Bindung FEHLER|FATAL EXCEPTION|SIGABRT' real-candidate-logcat-final.txt; then
+            echo "Native error evidence present"
+            exit 1
+          fi
 
       - name: Upload real candidate visual/identity/lifecycle evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: celine-real-candidate-render-evidence
+          name: ${{ inputs.room_exact_baseline && format('celine-s25-native-baseline-api-{0}', matrix.api-level) || 'celine-real-candidate-render-evidence' }}
           path: |
             morph-proof/v65-production-report.json
             morph-proof/v65-validation-report.json
@@ -228,5 +304,7 @@ jobs:
             real-candidate-multiview-logcat.txt
             real-candidate-logcat.txt
             real-candidate-prefs.xml
-          if-no-files-found: ignore
+            room-baseline-scope.txt
+            room-baseline-installed-apk.sha256
+          if-no-files-found: ${{ inputs.room_exact_baseline && 'error' || 'ignore' }}
           retention-days: 30
