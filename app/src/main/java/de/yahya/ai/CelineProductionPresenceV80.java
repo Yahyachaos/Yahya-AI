@@ -439,13 +439,24 @@ final class CelineProductionPresenceV80 {
                 loggedCall = true;
                 Celine3DDiagnostics.record(view.getContext(), "V80-420",
                         "Central CALL Presence aktiv",
-                        "root/seat+posture+conversation+gaze+face · oneTransaction=true oneSkinUpdate=true");
+                        "root/seat+posture+conversation+gaze+face · oneTransaction=true oneSkinUpdate=true"
+                                + rootWorldDiagnostic());
             } else if (!callNow && !loggedHome) {
                 loggedHome = true;
                 Celine3DDiagnostics.record(view.getContext(), "V80-410",
                         "Central HOME Presence aktiv",
-                        "root/world+posture+conversation+gaze+face · oneTransaction=true oneSkinUpdate=true");
+                        "root/world+posture+conversation+gaze+face · oneTransaction=true oneSkinUpdate=true"
+                                + rootWorldDiagnostic());
             }
+        }
+
+        // Native root matrix translation (not the geometric mesh center), after the
+        // transform transaction and skin update. Record only the existing phase markers.
+        private String rootWorldDiagnostic() {
+            float[] world = transforms.getWorldTransform(rootInstance, new float[16]);
+            return " rootWorldXYZ=" + world[12] + "," + world[13] + "," + world[14]
+                    + " rootBaseZ=" + rootBase[14] + " roomMotion=" + roomMotion
+                    + " legacyTalkAnchorApplied=" + S25_NAVIGATION_CALIBRATED;
         }
 
         boolean requestRoomAnchor(String anchorId) {
@@ -1112,7 +1123,7 @@ final class CelineProductionPresenceV80 {
         }
 
         private void applyRoot(float home, float call) {
-            boolean roomOwnsRoot = roomMotion != RoomMotion.AMBIENT;
+            boolean roomOwnsRoot = S25_NAVIGATION_CALIBRATED && roomMotion != RoomMotion.AMBIENT;
             float floorMix = smoothStep(roomFloorBlend);
             float bedActivity = bedPose.activity();
             float homeX = roomOwnsRoot ? roomX + bedPose.rootX() : homeFrame.x;
@@ -1125,11 +1136,16 @@ final class CelineProductionPresenceV80 {
             float roomFloorY = roomOwnsRoot
                     ? roomFloorCorrectionY * floorMix + bedPose.rootY() : 0.0f;
 
-            float x = (layerMask & LAYER_BASE) == 0 ? 0.0f : home * homeX;
+            // The uncalibrated historical talk anchor is not an AMBIENT placement.
+            // Apply local presentation motion in the same rotated world basis as V61
+            // and the camera; neither HOME nor CALL reintroduces the old anchor depth.
+            float axis = S25_NAVIGATION_CALIBRATED ? 1.0f : Celine3DView.S25_PRESENTATION_XZ_SIGN;
+            float homeAnchorZ = S25_NAVIGATION_CALIBRATED ? talkAnchor.localZ : 0.0f;
+            float x = (layerMask & LAYER_BASE) == 0 ? 0.0f : axis * home * homeX;
             float y = (layerMask & LAYER_BASE) == 0 ? 0.0f
                     : home * (homeBob + roomFloorY) + call * CALL_ROOT_DOWN;
             float z = (layerMask & LAYER_BASE) == 0 ? 0.0f
-                    : home * (homeZ + talkAnchor.localZ) + call * CALL_ROOT_FORWARD;
+                    : axis * (home * (homeZ + homeAnchorZ) + call * CALL_ROOT_FORWARD);
             float yaw = (layerMask & LAYER_BASE) == 0 ? 0.0f : home * homeYaw;
             float bedPitch = (layerMask & LAYER_BASE) == 0 ? 0.0f
                     : home * bedPose.rootPitch();

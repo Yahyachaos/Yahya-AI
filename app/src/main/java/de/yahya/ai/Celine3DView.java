@@ -49,24 +49,30 @@ public final class Celine3DView extends FrameLayout {
     private static final String IMPORT_DIR = "models";
     private static final String IMPORT_FILE = "celine.glb";
     private static final float MODEL_TARGET_SIZE = 3.15f;
-    private static final float CAMERA_TARGET_Z = -4.0f;
+    // Presentation only: canonical S25 origin, with the camera facing the actually open -Z side.
+    static final float S25_PRESENTATION_Z = CelineRoomWorldContractV80.RUNTIME_OFFSET_Z;
+    static final float S25_PRESENTATION_YAW_DEG = 180.0f;
+    static final float S25_PRESENTATION_XZ_SIGN = -1.0f;
+    private static final float CAMERA_TARGET_Z = S25_PRESENTATION_Z;
+    private static final float S25_GENERIC_CENTER_Y = 1.55f;
     private static final float CAMERA_BASE_DISTANCE = 5.0f;
     private static final float CAMERA_PAN_X_MAX = 2.50f;
     private static final float CAMERA_PAN_Y_MAX = 2.00f;
     private static final float CAMERA_ZOOM_MIN = 0.55f;
     private static final float CAMERA_ZOOM_MAX = 4.60f;
 
-    // Exact Proof #63 camera, converted from user/Blender coordinates into the runtime room world:
-    // user X -> -Filament X, user height + roomY(-1.55), user depth + roomZ(-4.0).
-    // The renderer owns the final pre-render camera write, so these values deliberately override
-    // the stale v25/v44 projection callbacks immediately before every real Filament frame.
+    // Remove the historical world translation exactly once (Y +1.55, Z +4.0).
+    // The native S25 shell opens at -Z, not +Z. Rotate the camera/avatar presentation
+    // together by 180 degrees about world Y, preserving the relative camera geometry,
+    // lens and dolly ratios. This is a proper rotation, not a room or furniture mirror.
+    // The final pre-render writer and reset share this same basis.
     private static final double REFERENCE_FOCAL_LENGTH_MM = 17.36812218122181;
-    private static final double REFERENCE_EYE_X = -0.380078125;
-    private static final double REFERENCE_EYE_Y = -0.3265625;
-    private static final double REFERENCE_EYE_Z = -1.1265625;
-    private static final double REFERENCE_TARGET_X = -0.0565625;
-    private static final double REFERENCE_TARGET_Y = -1.10;
-    private static final double REFERENCE_TARGET_Z = -4.30;
+    private static final double REFERENCE_EYE_X = 0.380078125;
+    private static final double REFERENCE_EYE_Y = 1.2234375;
+    private static final double REFERENCE_EYE_Z = -2.8734375;
+    private static final double REFERENCE_TARGET_X = 0.0565625;
+    private static final double REFERENCE_TARGET_Y = 0.45;
+    private static final double REFERENCE_TARGET_Z = 0.30;
     private static final float CALL_REFERENCE_BASE_ZOOM = 0.70f;
 
     static { Gltfio.init(); }
@@ -560,14 +566,14 @@ public final class Celine3DView extends FrameLayout {
         float baseZoom = callStage ? CALL_REFERENCE_BASE_ZOOM : 1.0f;
         float normalizedZoom = Math.max(0.10f, cameraZoom / baseZoom);
         double inverseZoom = 1.0 / normalizedZoom;
-        double panX = cameraPanX * 0.28;
+        double panX = S25_PRESENTATION_XZ_SIGN * cameraPanX * 0.28;
         double panY = cameraPanY * 0.28;
 
         if (diagnosticCameraOrbitEnabled) {
             double dx = REFERENCE_EYE_X - REFERENCE_TARGET_X;
             double dz = REFERENCE_EYE_Z - REFERENCE_TARGET_Z;
             double radius = Math.sqrt(dx * dx + dz * dz) * inverseZoom;
-            double yawRad = Math.toRadians(diagnosticCameraOrbitYawDeg);
+            double yawRad = Math.toRadians(diagnosticCameraOrbitYawDeg + S25_PRESENTATION_YAW_DEG);
             double targetX = REFERENCE_TARGET_X + panX;
             double targetY = REFERENCE_TARGET_Y + panY;
             double targetZ = REFERENCE_TARGET_Z;
@@ -701,7 +707,8 @@ public final class Celine3DView extends FrameLayout {
         Matrix.setIdentityM(scaleMatrix, 0);
         Matrix.scaleM(scaleMatrix, 0, scale, scale, scale);
         Matrix.setIdentityM(centerAtTarget, 0);
-        Matrix.translateM(centerAtTarget, 0, 0.0f, 0.0f, CAMERA_TARGET_Z);
+        Matrix.translateM(centerAtTarget, 0, 0.0f, S25_GENERIC_CENTER_Y, CAMERA_TARGET_Z);
+        Matrix.rotateM(centerAtTarget, 0, S25_PRESENTATION_YAW_DEG, 0.0f, 1.0f, 0.0f);
         Matrix.multiplyMM(temp, 0, scaleMatrix, 0, moveToOrigin, 0);
         Matrix.multiplyMM(transform, 0, centerAtTarget, 0, temp, 0);
 
