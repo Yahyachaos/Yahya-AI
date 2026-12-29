@@ -61,18 +61,20 @@ public final class Celine3DView extends FrameLayout {
     private static final float CAMERA_ZOOM_MIN = 0.55f;
     private static final float CAMERA_ZOOM_MAX = 4.60f;
 
-    // Remove the historical world translation exactly once (Y +1.55, Z +4.0).
-    // The native S25 shell opens at -Z, not +Z. Rotate the camera/avatar presentation
-    // together by 180 degrees about world Y, preserving the relative camera geometry,
-    // lens and dolly ratios. This is a proper rotation, not a room or furniture mirror.
+    // S25 presentation: the former external -Z eye looked through the immutable
+    // drapes (native HOME failure, run 52613468235). Place the eye on their interior
+    // side and left of the bed, using actual source-fidelity GLB triangle visibility
+    // with the native root matrices. Target the upper body just in front of the
+    // avatar's central HOME root. A shorter lens accommodates the shorter sightline.
+    // HOME/CALL zoom normalization, pan/orbit and the avatar/world basis stay intact.
     // The final pre-render writer and reset share this same basis.
-    private static final double REFERENCE_FOCAL_LENGTH_MM = 17.36812218122181;
-    private static final double REFERENCE_EYE_X = 0.380078125;
-    private static final double REFERENCE_EYE_Y = 1.2234375;
-    private static final double REFERENCE_EYE_Z = -2.8734375;
-    private static final double REFERENCE_TARGET_X = 0.0565625;
-    private static final double REFERENCE_TARGET_Y = 0.45;
-    private static final double REFERENCE_TARGET_Z = 0.30;
+    private static final double REFERENCE_FOCAL_LENGTH_MM = 7.5;
+    private static final double REFERENCE_EYE_X = -0.45;
+    private static final double REFERENCE_EYE_Y = 1.20;
+    private static final double REFERENCE_EYE_Z = -0.77;
+    private static final double REFERENCE_TARGET_X = -0.05;
+    private static final double REFERENCE_TARGET_Y = 1.02;
+    private static final double REFERENCE_TARGET_Z = -0.30;
     private static final float CALL_REFERENCE_BASE_ZOOM = 0.70f;
 
     static { Gltfio.init(); }
