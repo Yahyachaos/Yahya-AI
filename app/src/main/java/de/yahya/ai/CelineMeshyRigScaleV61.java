@@ -31,7 +31,7 @@ final class CelineMeshyRigScaleV61 {
     // The effective Meshy source extent is ~1.753 m, matching the human scale in Refernzbild.png.
     // Keep the canonical rig/mesh untouched and normalize only its runtime presentation height.
     private static final float TARGET_HEIGHT = 1.75f;
-    private static final float ROOM_FLOOR_Y = -1.55f;
+    private static final float ROOM_FLOOR_Y = CelineRoomWorldContractV80.RUNTIME_OFFSET_Y;
     private static final float FLOOR_CLEARANCE_M = 0.002f;
     private static final float CAMERA_TARGET_Z = -4.0f;
     private static final float MAX_TINY_BOUNDS = 0.25f;
@@ -178,6 +178,9 @@ final class CelineMeshyRigScaleV61 {
             return false;
         }
 
+        // Validate the authoritative S25 world (including the zero-height nav floor) before
+        // moving the production rig. Synthetic/non-production models have already returned.
+        CelineRoomWorldContractV80.load(activity);
         float correction = 1.0f / rigScale;
         float correctedExtent = maxExtent * correction;
         if (!(correctedExtent > 0.10f) || Float.isNaN(correctedExtent) || Float.isInfinite(correctedExtent)) {

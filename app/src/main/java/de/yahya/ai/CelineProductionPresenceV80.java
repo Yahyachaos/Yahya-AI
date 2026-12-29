@@ -100,6 +100,9 @@ final class CelineProductionPresenceV80 {
     private static final float ROOM_FLOOR_BLEND_PER_SECOND = 2.4f;
     private static final float TABLE_LEAN_BLEND_PER_SECOND = 2.2f;
     private static final float MAX_ROOM_FLOOR_CORRECTION_M = 0.65f;
+    // S25 anchors and contact/collision geometry are still unverified. A valid floor
+    // must not implicitly unlock the historical 9R route/contact graph.
+    private static final boolean S25_NAVIGATION_CALIBRATED = false;
 
     private static final WeakHashMap<Celine3DView, Mixer> MIXERS = new WeakHashMap<>();
 
@@ -343,10 +346,12 @@ final class CelineProductionPresenceV80 {
                             + " face=CelineMorphRuntimeV62 PCM=v77"
                             + " block5SixJointArms=true fingerBones=false"
                             + " block6SocialGaze=true independentWriter=false"
-                            + " 9RNav=true walking=MeshyCanonical tableLean=true bedChain=true"
+                            + " 9RNav=" + S25_NAVIGATION_CALIBRATED
+                            + " walking=MeshyCanonical tableLean=" + S25_NAVIGATION_CALIBRATED
+                            + " bedChain=" + S25_NAVIGATION_CALIBRATED
                             + " probe=" + probeModel);
             Celine3DDiagnostics.record(context, "V80-470", "9R Floor-Root kalibriert",
-                    "floorY=" + talkAnchor.worldY
+                    "floorY=" + CelineRoomWorldContractV80.RUNTIME_OFFSET_Y
                             + " nominalSoleY=" + rootBase[13]
                             + " correctionY=" + roomFloorCorrectionY
                             + " scope=9R_room_root_only eased=true CALL=false");
@@ -354,7 +359,8 @@ final class CelineProductionPresenceV80 {
 
         private float resolveRoomFloorCorrectionY() {
             if (probeModel) return 0.0f;
-            float correction = talkAnchor.worldY - rootBase[13];
+            // The verified world floor is authoritative, not an uncalibrated legacy anchor.
+            float correction = CelineRoomWorldContractV80.RUNTIME_OFFSET_Y - rootBase[13];
             float localOriginCorrection = CelineRoomWorldContractV80.RUNTIME_OFFSET_Y;
             boolean alreadyRoomGrounded = Math.abs(correction) <= MAX_ROOM_FLOOR_CORRECTION_M;
             boolean localOriginModel = Math.abs(correction - localOriginCorrection)
@@ -363,7 +369,7 @@ final class CelineProductionPresenceV80 {
                     || correction > 0.0f
                     || (!alreadyRoomGrounded && !localOriginModel)) {
                 throw new IllegalStateException(
-                        "Ungültige 9R Floor-Kalibrierung: floor=" + talkAnchor.worldY
+                        "Ungültige 9R Floor-Kalibrierung: floor=" + CelineRoomWorldContractV80.RUNTIME_OFFSET_Y
                                 + " sole=" + rootBase[13] + " correction=" + correction
                                 + " localOriginCorrection=" + localOriginCorrection
                                 + " alreadyRoomGrounded=" + alreadyRoomGrounded
@@ -444,6 +450,12 @@ final class CelineProductionPresenceV80 {
 
         boolean requestRoomAnchor(String anchorId) {
             String target = anchorId == null ? "" : anchorId.trim();
+            if (!S25_NAVIGATION_CALIBRATED) {
+                Celine3DDiagnostics.record(view.getContext(), "V80-476",
+                        "9R Room-Ziel abgelehnt",
+                        "target=" + target + " reason=S25_geometry_unverified");
+                return false;
+            }
             if (target.isEmpty() || roomNavigator.anchor(target) == null) {
                 Celine3DDiagnostics.record(view.getContext(), "V80-476",
                         "9R Room-Ziel abgelehnt", "target=" + target + " reason=unknown_anchor");
