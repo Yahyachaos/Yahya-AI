@@ -105,9 +105,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$REQUESTED_SHA" = fc7a84a083a203b9c32e4fcdca0ed131416b993e
+          test "$REQUESTED_SHA" = dc5a0b34437925229d2fea52de0762ff981cc53f
           test "$(git rev-parse HEAD)" = "$REQUESTED_SHA"
-          test "$(bash ci/celine-runtime-fingerprint.sh HEAD)" = 6fbf4c056a92fab8d3e37c33d783744c0b3195784a180d0c280ca55d16b06585
+          test "$(bash ci/celine-runtime-fingerprint.sh HEAD)" = e4e5a3cfe97f379dbbbe2d8fb7051e222658204d83d0ce5e43522622ce7438a2
 
       - name: Verify canonical Celine source
         run: bash ci/verify-celine-source.sh
@@ -189,15 +189,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ci-apk
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52513381146" | jq -e '.id == 52513381146 and .run_attempt == 1 and .head_sha == "fc7a84a083a203b9c32e4fcdca0ed131416b993e" and .status == "completed" and .conclusion == "success"' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52513381146/artifacts?per_page=100" | jq -e '[.artifacts[] | select(.id == 18142141051 and .name == "yahya-ai-debug" and .expired == false and .digest == "sha256:5e9fd0364efad39591f6253017f8c721d466857571841f67465fbb39c4236928")] | length == 1' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18142141051/zip" > ci-apk/pinned.zip
-          echo "5e9fd0364efad39591f6253017f8c721d466857571841f67465fbb39c4236928  ci-apk/pinned.zip" | sha256sum -c -
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52539804967" | jq -e '.id == 52539804967 and .run_attempt == 1 and .head_sha == "dc5a0b34437925229d2fea52de0762ff981cc53f" and .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52539804967/artifacts?per_page=100" | jq -e '[.artifacts[] | select(.id == 18151349201 and .name == "yahya-ai-debug" and .expired == false and .digest == "sha256:6cf84c46c6f7a541f135fb19159232623714f787a10b4d4cf257316e51698558")] | length == 1' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18151349201/zip" > ci-apk/pinned.zip
+          echo "6cf84c46c6f7a541f135fb19159232623714f787a10b4d4cf257316e51698558  ci-apk/pinned.zip" | sha256sum -c -
           test "$(unzip -Z1 ci-apk/pinned.zip)" = app-debug.apk
           unzip -p ci-apk/pinned.zip app-debug.apk > ci-apk/app-debug.apk
-          echo "a36ead5bf62a7788170234bdcc1e4f99135c9508c86751b891b96665fbd3cf7a  ci-apk/app-debug.apk" | sha256sum -c -
+          echo "eead51ecf2dfafb25ea62ed08a56257446909dfd70101d2a6d9ae1f0cf604fdb  ci-apk/app-debug.apk" | sha256sum -c -
           sha256sum ci-apk/app-debug.apk | tee real-candidate-apk.sha256
-          printf '%s\n' "runtime_fingerprint=6fbf4c056a92fab8d3e37c33d783744c0b3195784a180d0c280ca55d16b06585" "android_build_run=52513381146" "android_build_attempt=1" "android_build_sha=fc7a84a083a203b9c32e4fcdca0ed131416b993e" "debug_artifact_id=18142141051" "emulator_api=$API_LEVEL" "scope=ROOM_BASELINE_DIAGNOSTIC_NOT_FULL_VISUAL_ACCEPTANCE" > real-candidate-runtime-fingerprint.txt
+          printf '%s\n' "runtime_fingerprint=e4e5a3cfe97f379dbbbe2d8fb7051e222658204d83d0ce5e43522622ce7438a2" "android_build_run=52539804967" "android_build_attempt=1" "android_build_sha=dc5a0b34437925229d2fea52de0762ff981cc53f" "debug_artifact_id=18151349201" "emulator_api=$API_LEVEL" "scope=ROOM_BASELINE_DIAGNOSTIC_NOT_FULL_VISUAL_ACCEPTANCE" > real-candidate-runtime-fingerprint.txt
 
       - name: Reuse runner-preinstalled Android SDK (setup-android v3 legacy tools fails)
         shell: bash
@@ -233,7 +233,7 @@ jobs:
             [[ "$pkgpath" == package:*/base.apk ]];
             test "$(printf "%s\n" "$pkgpath" | wc -l)" -eq 1;
             adb pull "${pkgpath#package:}" ci-apk/installed-base.apk;
-            echo "a36ead5bf62a7788170234bdcc1e4f99135c9508c86751b891b96665fbd3cf7a  ci-apk/installed-base.apk" | sha256sum -c -;
+            echo "eead51ecf2dfafb25ea62ed08a56257446909dfd70101d2a6d9ae1f0cf604fdb  ci-apk/installed-base.apk" | sha256sum -c -;
             sha256sum ci-apk/installed-base.apk > room-baseline-installed-apk.sha256;
             fi'
 
