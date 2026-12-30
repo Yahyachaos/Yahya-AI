@@ -487,13 +487,22 @@ final class CelineVideoCallV45 {
             if (!(slot instanceof FrameLayout)) return;
             FrameLayout target = (FrameLayout) slot;
 
-            if (avatarStage.getParent() instanceof ViewGroup) {
-                originalStageParent = (ViewGroup) avatarStage.getParent();
-                originalStageIndex = originalStageParent.indexOfChild(avatarStage);
-                originalStageLayout = avatarStage.getLayoutParams();
-                originalStageParent.removeView(avatarStage);
-            }
-            target.addView(avatarStage, new FrameLayout.LayoutParams(-1, -1));
+            moveAvatarStage(() -> {
+                if (avatarStage.getParent() instanceof ViewGroup) {
+                    originalStageParent = (ViewGroup) avatarStage.getParent();
+                    originalStageIndex = originalStageParent.indexOfChild(avatarStage);
+                    originalStageLayout = avatarStage.getLayoutParams();
+                    originalStageParent.removeView(avatarStage);
+                }
+                target.addView(avatarStage, new FrameLayout.LayoutParams(-1, -1));
+            });
+        }
+
+        // Both directions use the same synchronous UI-owned reparent bracket.
+        private void moveAvatarStage(Runnable move) {
+            Celine3DView threeD = find3D(avatarStage);
+            if (threeD != null) threeD.runStageReparent(move);
+            else move.run();
         }
 
         void applyCallLens() {
@@ -613,14 +622,16 @@ final class CelineVideoCallV45 {
             stopCurrentSpeech();
             setAvatarState("IDLE");
 
-            if (avatarStage != null && avatarStage.getParent() instanceof ViewGroup) {
-                ((ViewGroup) avatarStage.getParent()).removeView(avatarStage);
-            }
-            if (originalStageParent != null && avatarStage != null) {
-                int index = Math.max(0, Math.min(originalStageIndex, originalStageParent.getChildCount()));
-                if (originalStageLayout != null) originalStageParent.addView(avatarStage, index, originalStageLayout);
-                else originalStageParent.addView(avatarStage, index);
-            }
+            moveAvatarStage(() -> {
+                if (avatarStage != null && avatarStage.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) avatarStage.getParent()).removeView(avatarStage);
+                }
+                if (originalStageParent != null && avatarStage != null) {
+                    int index = Math.max(0, Math.min(originalStageIndex, originalStageParent.getChildCount()));
+                    if (originalStageLayout != null) originalStageParent.addView(avatarStage, index, originalStageLayout);
+                    else originalStageParent.addView(avatarStage, index);
+                }
+            });
             if (overlay != null && overlay.getParent() instanceof ViewGroup) {
                 ((ViewGroup) overlay.getParent()).removeView(overlay);
             }

@@ -92,6 +92,7 @@ public final class Celine3DView extends FrameLayout {
 
     private final Context appContext;
     private final SurfaceView surfaceView;
+    private final CelineStageReparentScopeV80 stageReparent = new CelineStageReparentScopeV80();
     // The Actions software GPU stalls SurfaceFlinger/system_server when a full
     // Filament frame is submitted on *every* UI vsync. Keep the native device
     // render path unchanged; give the Android emulator accessibility/IME and
@@ -870,6 +871,26 @@ public final class Celine3DView extends FrameLayout {
         Celine3DDiagnostics.record(appContext, "REN-326",
                 "Celine3DView detached", "stop renderer");
         stopRendering();
+        // A synchronous HOME/CALL move keeps this Engine and Scene. SurfaceHolder
+        // still retires its old swapchain independently when the surface is destroyed.
+        if (!isStageReparenting()) releaseDetachedResources();
+        super.onDetachedFromWindow();
+    }
+
+    boolean isStageReparenting() { return stageReparent.isActive(); }
+
+    void runStageReparent(Runnable move) {
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            throw new IllegalStateException("Stage reparent must run on UI thread");
+        }
+        if (!isAttachedToWindow()) {
+            move.run();
+            return;
+        }
+        stageReparent.run(move, this::isAttachedToWindow, this::releaseDetachedResources);
+    }
+
+    private void releaseDetachedResources() {
         // Never invoke Room gltfio teardown on Android's unadopted UI thread.
         // The owner queue orders this after any pending Room creation.
         CelineRoomEnvironmentV80.release(this);
@@ -879,7 +900,6 @@ public final class Celine3DView extends FrameLayout {
         } else {
             destroySwapChain();
         }
-        super.onDetachedFromWindow();
     }
 
     public void setAvatarState(CelineAvatarController.State next) {

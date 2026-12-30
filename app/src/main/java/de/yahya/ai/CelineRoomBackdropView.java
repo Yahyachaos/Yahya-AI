@@ -48,7 +48,9 @@ final class CelineRoomBackdropView extends View {
         ++roomRequestGeneration; // Discard Room work requested by an old attachment.
         runRoomLifecycle(true, () -> {
             Celine3DView threeD = findSibling3D();
-            if (threeD != null) CelineRoomEnvironmentV80.release(threeD);
+            if (threeD != null && !threeD.isStageReparenting()) {
+                CelineRoomEnvironmentV80.release(threeD);
+            }
         }, super::onDetachedFromWindow);
     }
 
