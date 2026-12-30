@@ -5,6 +5,8 @@ APK="${1:-app/build/outputs/apk/debug/app-debug.apk}"
 CANDIDATE="${2:-morph-proof/celine_morph_candidate.glb}"
 PACKAGE="de.yahya.ai"
 ACTIVITY="de.yahya.ai/.MainActivity"
+EXPECT_MEASURED_V85="${CELINE_EXPECT_MEASURED_V85:-false}"
+MEASURED_V85_SHA="f54ce849fae239e2a4c6343508f5facb18c6a14c5e6ae6a88e05a913a0e57bc2"
 
 collect() {
   adb logcat -d > real-candidate-logcat.txt 2>/dev/null || true
@@ -22,13 +24,35 @@ wait_for_log() {
   local needle="$1"
   local label="$2"
   for _ in $(seq 1 35); do
-    if adb logcat -d | grep -q "$needle"; then
+    local snapshot
+    if snapshot="$(adb logcat -d)" && grep -Fq "$needle" <<<"$snapshot"; then
       echo "Ready: $label"
       return 0
     fi
     sleep 1
   done
   fail "timed out waiting for $label ($needle)"
+}
+
+# v85 deliberately does not execute the historical V39/V75 overrides for the measured GLB.
+# Require its actual load identity, source material path and measured standing owner instead.
+# Marker evidence is structural only; genuine pixels and manual visual review remain mandatory.
+require_v85_material_pose() {
+  local log="$1"
+  grep -F 'V85-100' "$log" | grep -F "sha256=$MEASURED_V85_SHA measuredRig=true" >/dev/null ||
+    fail "v85 measured GLB identity missing"
+  grep -F 'V85-101' "$log" | grep -F 'litSource=true authoredFactors=true authoredSamplers=true' >/dev/null ||
+    fail "v85 authored material path missing"
+  grep -F 'V85-110' "$log" | grep -F "sourceSha256=$MEASURED_V85_SHA" |
+    grep -F 'bindPoseMeasured=true nativeVisual=UNVERIFIED' >/dev/null ||
+    fail "v85 measured standing binding missing"
+  grep -F 'V80-400' "$log" | grep -F 'bones=20/20' >/dev/null ||
+    fail "v85 full production bones missing"
+  grep -F 'V80-410' "$log" | grep -F 'measuredStanding=true' >/dev/null ||
+    fail "v85 measured HOME root missing"
+  if grep -Eq 'V39-150|V75-160|V43-150|REN-305' "$log"; then
+    fail "v85 packaged measured source was overridden or private"
+  fi
 }
 
 dump_ui_with_retry() {
@@ -61,19 +85,27 @@ APK_CANDIDATE_SHA="$(unzip -p "$APK" assets/models/celine.glb | sha256sum | awk 
 [[ "$APK_CANDIDATE_SHA" = "$CANDIDATE_SHA" ]] ||
   fail "APK candidate mismatch expected=$CANDIDATE_SHA packaged=$APK_CANDIDATE_SHA"
 echo "Packaged production candidate: bytes=$CANDIDATE_BYTES sha256=$CANDIDATE_SHA"
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  [[ "$CANDIDATE_SHA" = "$MEASURED_V85_SHA" ]] || fail "v85 exact candidate mismatch"
+fi
 
 adb install -r "$APK"
 adb shell pm clear "$PACKAGE" >/dev/null || fail "could not clear private model state"
 adb shell am force-stop "$PACKAGE" || true
-adb logcat -c || true
+adb logcat -c || fail "could not clear logcat before fresh proof"
 PRIVATE_MODEL="$(adb shell "run-as $PACKAGE sh -c 'test -e files/models/celine.glb && echo yes || echo no'" | tr -d '\r ' || true)"
 [[ "$PRIVATE_MODEL" = "no" ]] || fail "private candidate unexpectedly present before APK-source proof"
 
 adb shell pm grant "$PACKAGE" android.permission.RECORD_AUDIO || true
 adb shell am start -W -n "$ACTIVITY"
 wait_for_log 'V61-110' 'packaged production rig-scale correction'
-wait_for_log 'V39-150' 'packaged production texture binding'
-wait_for_log 'V75-160' 'v75 semantic material ownership after V39'
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  wait_for_log 'V85-101' 'v85 authored lit material path'
+  wait_for_log 'V85-110' 'v85 measured standing owner'
+else
+  wait_for_log 'V39-150' 'packaged production texture binding'
+  wait_for_log 'V75-160' 'v75 semantic material ownership after V39'
+fi
 wait_for_log 'CTL-350' 'confirmed 3D activation after visible-frame probe'
 wait_for_log 'V80-400' 'central production root/body/head owner binding'
 wait_for_log 'V80-410' 'central layered HOME presence'
@@ -110,11 +142,15 @@ fi
 if ! grep -q 'V61-110' real-candidate-logcat-home.txt; then
   fail "packaged production rig-scale correction did not activate (V61-110 missing)"
 fi
-if ! grep -q 'V39-150' real-candidate-logcat-home.txt; then
-  fail "packaged production texture was not explicitly bound (V39-150 missing)"
-fi
-if ! grep -q 'V75-160' real-candidate-logcat-home.txt; then
-  fail "v75 semantic material owner did not restore top/jeans/shoes/hair after V39"
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  require_v85_material_pose real-candidate-logcat-home.txt
+else
+  if ! grep -q 'V39-150' real-candidate-logcat-home.txt; then
+    fail "packaged production texture was not explicitly bound (V39-150 missing)"
+  fi
+  if ! grep -q 'V75-160' real-candidate-logcat-home.txt; then
+    fail "v75 semantic material owner did not restore top/jeans/shoes/hair after V39"
+  fi
 fi
 if ! grep -q 'CTL-350' real-candidate-logcat-home.txt; then
   fail "3D controller did not confirm the visible candidate (CTL-350 missing)"
@@ -206,8 +242,16 @@ fi
 if ! grep -q 'V76-210' real-candidate-logcat-final.txt; then
   fail "v76 morph runtime activation evidence missing after lifecycle"
 fi
-if ! grep -q 'V75-160' real-candidate-logcat-final.txt; then
-  fail "v75 semantic material ownership evidence missing after lifecycle"
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  require_v85_material_pose real-candidate-logcat-final.txt
+  grep -F 'V80-420' real-candidate-logcat-final.txt | grep -F 'standingRoot' |
+    grep -F 'measuredStanding=true' >/dev/null || fail "v85 measured standing CALL root missing"
+  [[ "$PID" =~ ^[1-9][0-9]*$ && "$PID" = "$PID_CALL" && "$PID" = "$PID_RETURN" ]] ||
+    fail "v85 HOME/CALL/HOME_RETURN process continuity failed"
+else
+  if ! grep -q 'V75-160' real-candidate-logcat-final.txt; then
+    fail "v75 semantic material ownership evidence missing after lifecycle"
+  fi
 fi
 for marker in V80-400 V80-410 V80-420; do
   grep -q "$marker" real-candidate-logcat-final.txt || fail "v80 central-owner lifecycle marker missing: $marker"
@@ -219,4 +263,8 @@ if (( HOME_PRESENCE_RC != 0 || CALL_PRESENCE_RC != 0 || HOME_RETURN_PRESENCE_RC 
   fail "person-presence guard failed after complete HOME/CALL/HOME-return capture (HOME=$HOME_PRESENCE_RC CALL=$CALL_PRESENCE_RC HOME_RETURN=$HOME_RETURN_PRESENCE_RC)"
 fi
 
-printf 'PASS packaged v79 blink-localized facial rig + v75 semantic material + v80 central layered HOME/CALL owner: bytes=%s sha=%s pid_home=%s pid_call=%s pid_return=%s\n' "$CANDIDATE_BYTES" "$CANDIDATE_SHA" "$PID" "$PID_CALL" "$PID_RETURN"
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  printf 'PASS v85 packaged measured-source identity + standing lifecycle (manual visual pending): bytes=%s sha=%s pid_home=%s pid_call=%s pid_return=%s\n' "$CANDIDATE_BYTES" "$CANDIDATE_SHA" "$PID" "$PID_CALL" "$PID_RETURN"
+else
+  printf 'PASS packaged v79 blink-localized facial rig + v75 semantic material + v80 central layered HOME/CALL owner: bytes=%s sha=%s pid_home=%s pid_call=%s pid_return=%s\n' "$CANDIDATE_BYTES" "$CANDIDATE_SHA" "$PID" "$PID_CALL" "$PID_RETURN"
+fi

@@ -86,6 +86,7 @@ jobs:
     env:
       EXPECTED_EMULATOR_API: ${{ matrix.api-level }}
       ROOM_EXACT_BASELINE: ${{ inputs.room_exact_baseline }}
+      CELINE_EXPECT_MEASURED_V85: ${{ inputs.room_exact_baseline && inputs.target_sha == '709807cf04de0b6183d44b148a7a4fb2ebbcad73' }}
     strategy:
       fail-fast: false
       matrix:
@@ -105,9 +106,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$REQUESTED_SHA" = 6ab19623fb93e1fc0bb82f762f527699043483c7
+          test "$REQUESTED_SHA" = 709807cf04de0b6183d44b148a7a4fb2ebbcad73
           test "$(git rev-parse HEAD)" = "$REQUESTED_SHA"
-          test "$(bash ci/celine-runtime-fingerprint.sh HEAD)" = 568166a7264e83f556c17eccf35c3455e232efdbb3db7aeaaec4335872c0b6d1
+          test "$(bash ci/celine-runtime-fingerprint.sh HEAD)" = 0cacb5d56268a7e0b5f3ec27a74ecd5710f82e1721bf2a6b38a4426f4d97092b
+
+      - name: Load v85 proof-only script from the exact dispatched workflow revision
+        if: inputs.room_exact_baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CELINE_EXPECT_MEASURED_V85" = true
+          git show "$GITHUB_SHA:ci/celine-real-candidate-emulator-proof.sh" > ci/celine-real-candidate-emulator-proof.sh
+          bash -n ci/celine-real-candidate-emulator-proof.sh
+          git rev-parse "$GITHUB_SHA:ci/celine-real-candidate-emulator-proof.sh" | tee real-candidate-proof-script.blob
+          test "$(git hash-object ci/celine-real-candidate-emulator-proof.sh)" = "$(cat real-candidate-proof-script.blob)"
 
       - name: Verify canonical Celine source
         run: bash ci/verify-celine-source.sh
@@ -189,15 +201,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ci-apk
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52794105071" | jq -e '.id == 52794105071 and .run_attempt == 1 and .head_sha == "6ab19623fb93e1fc0bb82f762f527699043483c7" and .status == "completed" and .conclusion == "success"' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52794105071/artifacts?per_page=100" | jq -e '[.artifacts[] | select(.id == 18259960615 and .name == "yahya-ai-debug" and .expired == false and .digest == "sha256:8ee8268118ff8baa41383e73e87a6b60e48d8434b6bc0ef172ac2a54a2329d94")] | length == 1' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18259960615/zip" > ci-apk/pinned.zip
-          echo "8ee8268118ff8baa41383e73e87a6b60e48d8434b6bc0ef172ac2a54a2329d94  ci-apk/pinned.zip" | sha256sum -c -
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52856195844" | jq -e '.id == 52856195844 and .run_attempt == 1 and .head_sha == "709807cf04de0b6183d44b148a7a4fb2ebbcad73" and .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/52856195844/artifacts?per_page=100" | jq -e '[.artifacts[] | select(.id == 18285335301 and .name == "yahya-ai-debug" and .expired == false and .digest == "sha256:d0cb226f44736cc502e86c8111b774b5b425d5962b6324575d34508e14c36201")] | length == 1' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18285335301/zip" > ci-apk/pinned.zip
+          echo "d0cb226f44736cc502e86c8111b774b5b425d5962b6324575d34508e14c36201  ci-apk/pinned.zip" | sha256sum -c -
           test "$(unzip -Z1 ci-apk/pinned.zip)" = app-debug.apk
           unzip -p ci-apk/pinned.zip app-debug.apk > ci-apk/app-debug.apk
-          echo "fa24e262450358ca865c0c0f775e7fe14a84d1611c654c3f61ec2eb541b3edd7  ci-apk/app-debug.apk" | sha256sum -c -
+          echo "2aa7d19e5955f956fee4ffeeb2698f5622924ef2f6cc752c3b5068627c4caabc  ci-apk/app-debug.apk" | sha256sum -c -
           sha256sum ci-apk/app-debug.apk | tee real-candidate-apk.sha256
-          printf '%s\n' "runtime_fingerprint=568166a7264e83f556c17eccf35c3455e232efdbb3db7aeaaec4335872c0b6d1" "android_build_run=52794105071" "android_build_attempt=1" "android_build_sha=6ab19623fb93e1fc0bb82f762f527699043483c7" "debug_artifact_id=18259960615" "emulator_api=$API_LEVEL" "scope=ROOM_BASELINE_DIAGNOSTIC_NOT_FULL_VISUAL_ACCEPTANCE" > real-candidate-runtime-fingerprint.txt
+          printf '%s\n' "runtime_fingerprint=0cacb5d56268a7e0b5f3ec27a74ecd5710f82e1721bf2a6b38a4426f4d97092b" "android_build_run=52856195844" "android_build_attempt=1" "android_build_sha=709807cf04de0b6183d44b148a7a4fb2ebbcad73" "debug_artifact_id=18285335301" "emulator_api=$API_LEVEL" "scope=ROOM_BASELINE_DIAGNOSTIC_NOT_FULL_VISUAL_ACCEPTANCE" > real-candidate-runtime-fingerprint.txt
 
       - name: Reuse runner-preinstalled Android SDK (setup-android v3 legacy tools fails)
         shell: bash
@@ -233,7 +245,7 @@ jobs:
             [[ "$pkgpath" == package:*/base.apk ]];
             test "$(printf "%s\n" "$pkgpath" | wc -l)" -eq 1;
             adb pull "${pkgpath#package:}" ci-apk/installed-base.apk;
-            echo "fa24e262450358ca865c0c0f775e7fe14a84d1611c654c3f61ec2eb541b3edd7  ci-apk/installed-base.apk" | sha256sum -c -;
+            echo "2aa7d19e5955f956fee4ffeeb2698f5622924ef2f6cc752c3b5068627c4caabc  ci-apk/installed-base.apk" | sha256sum -c -;
             sha256sum ci-apk/installed-base.apk > room-baseline-installed-apk.sha256;
             fi'
 
@@ -243,7 +255,7 @@ jobs:
         run: |
           set -euo pipefail
           printf '%s\n' 'ROOM_VISUAL_ACCEPTANCE=UNVERIFIED' 'TOPVIEW=NOT_CAPTURED_BY_BASELINE' 'G2.3=PAUSED' > room-baseline-scope.txt
-          for name in real-candidate-home.png real-candidate-call.png real-candidate-home-return.png real-candidate-home.xml real-candidate-call.xml real-candidate-home-return.xml real-candidate-logcat-final.txt real-candidate-apk.sha256 real-candidate-runtime-fingerprint.txt room-baseline-installed-apk.sha256; do
+          for name in real-candidate-home.png real-candidate-call.png real-candidate-home-return.png real-candidate-home.xml real-candidate-call.xml real-candidate-home-return.xml real-candidate-logcat-final.txt real-candidate-apk.sha256 real-candidate-runtime-fingerprint.txt real-candidate-proof-script.blob room-baseline-installed-apk.sha256; do
             test -s "$name" || { echo "Missing required baseline evidence: $name"; exit 1; }
           done
           # Marker presence is only a prerequisite for manual and independent numeric inspection.
@@ -275,6 +287,7 @@ jobs:
             morph-proof/v76-multiview/*.json
             real-candidate-apk.sha256
             real-candidate-runtime-fingerprint.txt
+            real-candidate-proof-script.blob
             real-candidate-home.png
             real-candidate-call.png
             real-candidate-home-return.png
