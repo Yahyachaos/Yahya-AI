@@ -53,6 +53,11 @@ final class CelineSemanticMaterialsV75 {
         if (!(activity instanceof MainActivity) || decor == null) return;
         Celine3DView view = find3D(decor);
         if (view == null || !view.isAttachedToWindow()) return;
+        if (view.hasV85MeasuredModel()) {
+            // Preserve exact loaded semantic factors and embedded textures.
+            // No fabricated replacement textures or white scalar override.
+            return;
+        }
 
         try {
             Engine engine = (Engine) field(view, "engine");

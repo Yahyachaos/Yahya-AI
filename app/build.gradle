@@ -296,8 +296,8 @@ android {
         applicationId 'de.yahya.ai'
         minSdkVersion 29
         targetSdkVersion 30
-        versionCode 84
-        versionName '1.0-celin-v84'
+        versionCode 85
+        versionName '1.0-celin-v85'
     }
     signingConfigs {
         debug {

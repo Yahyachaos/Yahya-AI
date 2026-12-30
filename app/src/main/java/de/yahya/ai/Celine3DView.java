@@ -157,6 +157,8 @@ public final class Celine3DView extends FrameLayout {
     private volatile float lookY;
     private volatile boolean lookActive;
     private volatile float cameraPanX;
+    private volatile boolean v85MeasuredModel;
+    private volatile boolean v85StandingPresentation;
     private volatile float cameraPanY;
     private volatile float cameraZoom = 1.0f;
     private volatile boolean diagnosticCameraOrbitEnabled;
@@ -178,8 +180,8 @@ public final class Celine3DView extends FrameLayout {
                 // actual window focus without a lifecycle reset.
                 if (SOFTWARE_EMULATOR && !hasWindowFocus()) return;
                 if (swapChain == null || !isSurfaceReady()) return;
-                updateCameraPresence(frameTimeNanos);
                 updateLivePose(frameTimeNanos);
+                updateCameraPresence(frameTimeNanos);
                 if (renderer.beginFrame(swapChain, frameTimeNanos)) {
                     renderer.render(filamentView);
                     renderer.endFrame();
@@ -217,8 +219,8 @@ public final class Celine3DView extends FrameLayout {
         try {
             if (softwareWindowFocused && softwareSurfaceValid && swapChain != null) {
                 long frameNanos = System.nanoTime();
-                updateCameraPresence(frameNanos);
                 updateLivePose(frameNanos);
+                updateCameraPresence(frameNanos);
                 if (renderer.beginFrame(swapChain, frameNanos)) {
                     renderer.render(filamentView);
                     renderer.endFrame();
@@ -266,6 +268,11 @@ public final class Celine3DView extends FrameLayout {
 
     static boolean usesSoftwareRenderThread() { return SOFTWARE_EMULATOR; }
     boolean softwareCallStage() { return softwareCallStage; }
+    boolean hasV85MeasuredModel() { return v85MeasuredModel; }
+    void enableV85StandingPresentation() { v85StandingPresentation = true; }
+    boolean hasV85SharedDirectional() {
+        return scene != null && lightEntity != 0 && scene.hasEntity(lightEntity);
+    }
 
     public Celine3DView(Context context) throws Exception { this(context, true); }
 
@@ -440,8 +447,9 @@ public final class Celine3DView extends FrameLayout {
                 .build(engine);
         scene.setSkybox(skybox);
 
-        // Room work is frozen. Restore the illumination under which Celine's accepted v79
-        // appearance was visually approved, instead of tinting the shared renderer for a room.
+        // Filament selects only one strongest directional globally before
+        // testing renderable light channels. Share this key with Room channel 1;
+        // Room-specific punctual lights remain isolated. Candidate, not visual PASS.
         indirectLight = new IndirectLight.Builder()
                 .irradiance(1, new float[]{1.0f, 0.98f, 0.96f})
                 .intensity(7000.0f)
@@ -450,10 +458,12 @@ public final class Celine3DView extends FrameLayout {
 
         lightEntity = EntityManager.get().create();
         new LightManager.Builder(LightManager.Type.DIRECTIONAL)
-                .color(1.0f, 0.96f, 0.92f)
-                .intensity(32000.0f)
+                .color(1.0f, 0.98f, 0.96f)
+                .intensity(14000.0f)
                 .direction(-0.28f, -0.55f, -1.0f)
                 .castShadows(false)
+                .lightChannel(0, true)
+                .lightChannel(1, true)
                 .build(engine, lightEntity);
         scene.addEntity(lightEntity);
         Celine3DDiagnostics.record(appContext, "REN-304", "Licht/Kamera eingerichtet", "OK");
@@ -462,6 +472,10 @@ public final class Celine3DView extends FrameLayout {
         assetLoader = new AssetLoader(engine, materialProvider, EntityManager.get());
         resourceLoader = new ResourceLoader(engine, true);
         ByteBuffer modelBuffer = readModel(context);
+        String modelSha = CelineMeasuredPresentationV85.sha256(modelBuffer);
+        v85MeasuredModel = CelineMeasuredPresentationV85.MEASURED_SHA256.equals(modelSha);
+        Celine3DDiagnostics.record(appContext, "V85-100", "Geladene GLB-Identität",
+                "sha256=" + modelSha + " measuredRig=" + v85MeasuredModel);
         Celine3DDiagnostics.record(appContext, "REN-310", "GLB ByteBuffer bereit", modelBuffer.remaining() + " Bytes");
         asset = assetLoader.createAsset(modelBuffer);
         if (asset == null) {
@@ -477,9 +491,14 @@ public final class Celine3DView extends FrameLayout {
 
         resourceLoader.loadResources(asset);
         Celine3DDiagnostics.record(appContext, "REN-312", "GLB Ressourcen geladen", "loadResources OK");
-        tameMeshyMaterials();
-        Celine3DDiagnostics.record(appContext, "REN-313", "Runtime-Materialwerte gesetzt",
-                "akzeptierte v79 PBR-Normalisierung angewendet");
+        if (v85MeasuredModel) {
+            Celine3DDiagnostics.record(appContext, "V85-101", "Gemessene GLB-Quellmaterialien erhalten",
+                    "litSource=true authoredFactors=true authoredSamplers=true");
+        } else {
+            tameMeshyMaterials();
+            Celine3DDiagnostics.record(appContext, "REN-313", "Runtime-Materialwerte gesetzt",
+                    "legacy v79 PBR-Normalisierung angewendet");
+        }
         asset.releaseSourceData();
 
         normalizeAsset(asset);
@@ -561,11 +580,21 @@ public final class Celine3DView extends FrameLayout {
     private void updateCameraPresence(long frameTimeNanos) {
         int width = Math.max(1, SOFTWARE_EMULATOR ? softwareWidth : getWidth());
         int height = Math.max(1, SOFTWARE_EMULATOR ? softwareHeight : getHeight());
-        camera.setLensProjection(REFERENCE_FOCAL_LENGTH_MM,
-                (double) width / (double) height, 0.05, 1000.0);
-
         boolean callStage = SOFTWARE_EMULATOR ? softwareCallStage
                 : CelineCallUpperBodyPresenceV55.isCallStage(this);
+        double aspect = (double) width / (double) height;
+        boolean measured = v85StandingPresentation;
+        double focal = measured ? CelineMeasuredPresentationV85.focalLength(callStage, aspect)
+                : REFERENCE_FOCAL_LENGTH_MM;
+        double refEyeX = measured ? CelineMeasuredPresentationV85.EYE_X : REFERENCE_EYE_X;
+        double refEyeY = measured ? CelineMeasuredPresentationV85.EYE_Y : REFERENCE_EYE_Y;
+        double refEyeZ = measured ? CelineMeasuredPresentationV85.EYE_Z : REFERENCE_EYE_Z;
+        double refTargetX = measured ? CelineMeasuredPresentationV85.ROOT_X : REFERENCE_TARGET_X;
+        double refTargetY = measured
+                ? (callStage ? CelineMeasuredPresentationV85.CALL_TARGET_Y
+                    : CelineMeasuredPresentationV85.HOME_TARGET_Y) : REFERENCE_TARGET_Y;
+        double refTargetZ = measured ? CelineMeasuredPresentationV85.ROOT_Z : REFERENCE_TARGET_Z;
+        camera.setLensProjection(focal, aspect, 0.05, 1000.0);
         float baseZoom = callStage ? CALL_REFERENCE_BASE_ZOOM : 1.0f;
         float normalizedZoom = Math.max(0.10f, cameraZoom / baseZoom);
         double inverseZoom = 1.0 / normalizedZoom;
@@ -573,26 +602,26 @@ public final class Celine3DView extends FrameLayout {
         double panY = cameraPanY * 0.28;
 
         if (diagnosticCameraOrbitEnabled) {
-            double dx = REFERENCE_EYE_X - REFERENCE_TARGET_X;
-            double dz = REFERENCE_EYE_Z - REFERENCE_TARGET_Z;
+            double dx = refEyeX - refTargetX;
+            double dz = refEyeZ - refTargetZ;
             double radius = Math.sqrt(dx * dx + dz * dz) * inverseZoom;
-            double yawRad = Math.toRadians(diagnosticCameraOrbitYawDeg + S25_PRESENTATION_YAW_DEG);
-            double targetX = REFERENCE_TARGET_X + panX;
-            double targetY = REFERENCE_TARGET_Y + panY;
-            double targetZ = REFERENCE_TARGET_Z;
+            double yawRad = Math.toRadians(diagnosticCameraOrbitYawDeg + (measured ? CelineMeasuredPresentationV85.YAW_DEG : S25_PRESENTATION_YAW_DEG));
+            double targetX = refTargetX + panX;
+            double targetY = refTargetY + panY;
+            double targetZ = refTargetZ;
             double eyeX = targetX + Math.sin(yawRad) * radius;
-            double eyeY = targetY + (REFERENCE_EYE_Y - REFERENCE_TARGET_Y) * inverseZoom;
+            double eyeY = targetY + (refEyeY - refTargetY) * inverseZoom;
             double eyeZ = targetZ + Math.cos(yawRad) * radius;
             camera.lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, 0.0, 1.0, 0.0);
             return;
         }
 
-        double targetX = REFERENCE_TARGET_X + panX;
-        double targetY = REFERENCE_TARGET_Y + panY;
-        double targetZ = REFERENCE_TARGET_Z;
-        double eyeX = targetX + (REFERENCE_EYE_X - REFERENCE_TARGET_X) * inverseZoom;
-        double eyeY = targetY + (REFERENCE_EYE_Y - REFERENCE_TARGET_Y) * inverseZoom;
-        double eyeZ = targetZ + (REFERENCE_EYE_Z - REFERENCE_TARGET_Z) * inverseZoom;
+        double targetX = refTargetX + panX;
+        double targetY = refTargetY + panY;
+        double targetZ = refTargetZ;
+        double eyeX = targetX + (refEyeX - refTargetX) * inverseZoom;
+        double eyeY = targetY + (refEyeY - refTargetY) * inverseZoom;
+        double eyeZ = targetZ + (refEyeZ - refTargetZ) * inverseZoom;
         camera.lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, 0.0, 1.0, 0.0);
     }
 
@@ -619,17 +648,23 @@ public final class Celine3DView extends FrameLayout {
         // In the worker-render path the next queued frame is the sole camera
         // writer. Constructor-time setup occurs before that worker starts.
         if (!SOFTWARE_EMULATOR || softwareRenderHandler == null) {
-            camera.lookAt(REFERENCE_EYE_X, REFERENCE_EYE_Y, REFERENCE_EYE_Z,
-                    REFERENCE_TARGET_X, REFERENCE_TARGET_Y, REFERENCE_TARGET_Z,
-                    0.0, 1.0, 0.0);
+            if (v85StandingPresentation) {
+                updateCameraPresence(0L);
+            } else {
+                camera.lookAt(REFERENCE_EYE_X, REFERENCE_EYE_Y, REFERENCE_EYE_Z,
+                        REFERENCE_TARGET_X, REFERENCE_TARGET_Y, REFERENCE_TARGET_Z,
+                        0.0, 1.0, 0.0);
+            }
         }
         Celine3DDiagnostics.record(appContext, "V60-122", "Kamera auf Referenz-Default zurückgesetzt",
-                "pan=0,0 zoom=1 lens=" + REFERENCE_FOCAL_LENGTH_MM
-                        + " target=" + REFERENCE_TARGET_X + "," + REFERENCE_TARGET_Y + "," + REFERENCE_TARGET_Z);
+                "pan=0,0 zoom=1 measuredStanding=" + v85StandingPresentation);
     }
 
     private void updateLivePose(long frameTimeNanos) {
         CelineProductionPresenceV80.onFrame(this, frameTimeNanos);
+        if (v85MeasuredModel && getContext() instanceof MainActivity && !v85StandingPresentation) {
+            throw new IllegalStateException("Measured v85 rig normalization/presence unavailable");
+        }
     }
 
     private static float clamp(float value, float min, float max) {

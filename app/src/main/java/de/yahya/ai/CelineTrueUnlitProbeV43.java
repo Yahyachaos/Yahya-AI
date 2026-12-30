@@ -54,6 +54,11 @@ final class CelineTrueUnlitProbeV43 {
 
         try {
             byte[] original = readAll(working);
+            if (CelineMeasuredPresentationV85.matches(original)) {
+                Celine3DDiagnostics.record(context, "V85-103", "Gemessene GLB bleibt lit",
+                        "sourceSha256=" + CelineMeasuredPresentationV85.MEASURED_SHA256);
+                return "measured source preserved; no TRUE-UNLIT rewrite";
+            }
             ByteBuffer bb = ByteBuffer.wrap(original).order(ByteOrder.LITTLE_ENDIAN);
             if (original.length < 28 || bb.getInt(0) != GLB_MAGIC || bb.getInt(4) != 2) {
                 throw new IllegalArgumentException("Arbeitsmodell ist keine GLB v2");
@@ -134,6 +139,10 @@ final class CelineTrueUnlitProbeV43 {
         if (threeD == null) return;
 
         Context context = root.getContext();
+        if (threeD.hasV85MeasuredModel()) {
+            // Do not label the retained lit source as TRUE_UNLIT.
+            return;
+        }
         try {
             Field assetField = Celine3DView.class.getDeclaredField("asset");
             assetField.setAccessible(true);

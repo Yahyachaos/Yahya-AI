@@ -89,7 +89,9 @@ final class CelineRoomEnvironmentV80 {
     private static final float ROOM_WARM_FLOOR_FILL_X = -0.80f;
     private static final float ROOM_WARM_FLOOR_FILL_Y = 2.25f;
     private static final float ROOM_WARM_FLOOR_FILL_Z = 0.75f;
-    private static final float ROOM_WARM_FLOOR_FILL_LUMENS = 38_000.0f;
+    // v85 shared directional now reaches the room; reduce the old concentrated
+    // compensating fill. Actual floor/rug exposure remains a native visual gate.
+    private static final float ROOM_WARM_FLOOR_FILL_LUMENS = 8_000.0f;
     private static final float ROOM_WARM_FLOOR_FILL_FALLOFF_M = 2.85f;
     private static final float ROOM_WARM_FLOOR_FILL_CONE_INNER_RAD = 0.34f;
     private static final float ROOM_WARM_FLOOR_FILL_CONE_OUTER_RAD = 0.50f;
@@ -928,7 +930,7 @@ final class CelineRoomEnvironmentV80 {
                 // Do not derive a seat position from the reference photo or legacy offsets.
                 seatAnchor = null;
                 configureRoomLightChannels();
-                createRecoveryRoomKeyLight();
+                requireSharedRoomKeyLight(view);
                 createWarmFloorFillLight();
                 createFloorLampLight();
                 // Real-source shell's top-face UVs are meter-remapped; keep furniture/walls as-is.
@@ -1854,39 +1856,18 @@ final class CelineRoomEnvironmentV80 {
                 throw new IllegalStateException("Recovery Room light-channel isolation found no renderables");
             }
             Celine3DDiagnostics.record(context, "ROOM-118",
-                    "Source-PBR Room-Licht isoliert",
+                    "Source-PBR Room-Punktlichtkanal",
                     "renderables=" + isolated + " roomChannel=" + ROOM_LIGHT_CHANNEL
-                            + " sharedCelineKeyMutated=false sourceMaterialsMutated=false");
+                            + " sharedDirectional=true sourceMaterialsMutated=false");
         }
 
-        private void createRecoveryRoomKeyLight() {
-            int entity = EntityManager.get().create();
-            try {
-                new LightManager.Builder(LightManager.Type.DIRECTIONAL)
-                        .color(1.0f, 0.98f, 0.96f)
-                        .intensity(ROOM_RECOVERY_NEUTRAL_KEY_INTENSITY)
-                        .direction(ROOM_RECOVERY_NEUTRAL_KEY_DIR_X,
-                                ROOM_RECOVERY_NEUTRAL_KEY_DIR_Y,
-                                ROOM_RECOVERY_NEUTRAL_KEY_DIR_Z)
-                        .castShadows(false)
-                        .lightChannel(0, false)
-                        .lightChannel(ROOM_LIGHT_CHANNEL, true)
-                        .build(engine, entity);
-                scene.addEntity(entity);
-                recoveryRoomKeyLightEntity = entity;
-                Celine3DDiagnostics.record(context, "ROOM-119",
-                        "Neutraler Source-PBR Room-Key aktiv",
-                        "channel=" + ROOM_LIGHT_CHANNEL
-                                + " intensity=" + ROOM_RECOVERY_NEUTRAL_KEY_INTENSITY
-                                + " direction=" + ROOM_RECOVERY_NEUTRAL_KEY_DIR_X + ","
-                                + ROOM_RECOVERY_NEUTRAL_KEY_DIR_Y + ","
-                                + ROOM_RECOVERY_NEUTRAL_KEY_DIR_Z
-                                + " shadows=false cameraFurnitureCelineUnchanged=true");
-            } catch (Throwable error) {
-                try { engine.getLightManager().destroy(entity); } catch (Throwable ignored) {}
-                try { EntityManager.get().destroy(entity); } catch (Throwable ignored) {}
-                throw error;
+        private void requireSharedRoomKeyLight(Celine3DView view) {
+            if (!view.hasV85SharedDirectional()) {
+                throw new IllegalStateException("Shared room/avatar directional missing");
             }
+            Celine3DDiagnostics.record(context, "ROOM-119",
+                    "Gemeinsamer Room/Celin Directional in Scene vorhanden",
+                    "sharedChannels=0,1 separateRoomDirectional=false nativeVisual=UNVERIFIED");
         }
 
         private void createWarmFloorFillLight() {
