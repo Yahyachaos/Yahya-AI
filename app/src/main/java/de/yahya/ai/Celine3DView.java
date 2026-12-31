@@ -129,6 +129,7 @@ public final class Celine3DView extends FrameLayout {
     private CelineCameraProofV85.Request softwareCameraProofRequest;
     private CelineFrameReadinessV85.Frame softwareCameraProofEpoch;
     private int softwareCameraGuardRenderables;
+    private int softwareFrameTraceCount;
     private volatile Engine engine;
     private volatile Renderer renderer;
     private volatile Scene scene;
@@ -230,13 +231,20 @@ public final class Celine3DView extends FrameLayout {
         try {
             if (softwareWindowFocused && softwareSurfaceValid && swapChain != null) {
                 long frameNanos = System.nanoTime();
+                final boolean trace = softwareFrameTraceCount < 6;
+                final int attempt = trace ? ++softwareFrameTraceCount : 0;
+                final long started = SystemClock.elapsedRealtime();
+                if (trace) traceSoftwareFrame(attempt, "start", started, serial);
                 updateLivePose(frameNanos);
                 CelineFrameReadinessV85.Frame ready = readyFrameCandidate();
                 prepareSoftwareCameraProof(ready);
                 String cameraProof = updateCameraPresence(frameNanos);
                 if (renderer.beginFrame(swapChain, frameNanos)) {
+                    if (trace) traceSoftwareFrame(attempt, "begin", started, serial);
                     renderer.render(filamentView);
+                    if (trace) traceSoftwareFrame(attempt, "render-return", started, serial);
                     renderer.endFrame();
+                    if (trace) traceSoftwareFrame(attempt, "submitted-not-presented", started, serial);
                     publishCompletedFrame(ready);
                     publishSoftwareCameraProof(ready, cameraProof);
                     if (!firstFrameLogged) {
@@ -245,6 +253,8 @@ public final class Celine3DView extends FrameLayout {
                                 "Erster Filament-Frame gerendert",
                                 "Surface=" + softwareWidth + "x" + softwareHeight);
                     }
+                } else if (trace) {
+                    traceSoftwareFrame(attempt, "begin-skipped", started, serial);
                 }
             }
         } catch (Throwable error) {
@@ -258,6 +268,23 @@ public final class Celine3DView extends FrameLayout {
                         () -> renderSoftwareFrame(serial),
                         SOFTWARE_EMULATOR_FRAME_GAP_MS);
             }
+        }
+    }
+
+    // Bounded owner-side timing/allocation evidence only. A successful
+    // submission is not proof of a queued/displayed Surface buffer.
+    private void traceSoftwareFrame(int attempt, String phase, long started, int serial) {
+        try {
+            Runtime heap = Runtime.getRuntime();
+            android.util.Log.i("Celine3D", "REN-SW-TRACE attempt=" + attempt
+                    + " phase=" + phase + " elapsedMs=" + (SystemClock.elapsedRealtime() - started)
+                    + " render=" + serial + " surface=" + appliedSurfaceSerial
+                    + " viewport=" + softwareWidth + "x" + softwareHeight
+                    + " nativeHeapBytes=" + android.os.Debug.getNativeHeapAllocatedSize()
+                    + " javaUsedBytes=" + (heap.totalMemory() - heap.freeMemory())
+                    + " javaMaxBytes=" + heap.maxMemory());
+        } catch (RuntimeException ignored) {
+            // Diagnostics may not change readiness or render behavior.
         }
     }
 
@@ -519,19 +546,24 @@ public final class Celine3DView extends FrameLayout {
 
         resourceLoader.loadResources(asset);
         if (SOFTWARE_EMULATOR) {
-            // Same actual avatar-only culling guard as hardware V70; no room
-            // renderable or model/material byte is changed.
+            // Isolate #1926's startup regression: the previously visible
+            // measured v85 software path used normal frustum culling. Keep
+            // that policy explicitly for the measured model; legacy private
+            // multiview variants retain their existing no-culling guard.
+            // No room renderable or asset byte is changed.
             RenderableManager manager = engine.getRenderableManager();
             for (int entity : asset.getEntities()) {
                 if (!manager.hasComponent(entity)) continue;
                 int instance = manager.getInstance(entity);
                 if (instance == 0) continue;
-                manager.setCulling(instance, false);
+                manager.setCulling(instance, v85MeasuredModel);
                 softwareCameraGuardRenderables++;
             }
             if (softwareCameraGuardRenderables <= 0) {
                 throw new IllegalStateException("Software camera guard has no avatar renderables");
             }
+            android.util.Log.i("Celine3D", "REN-SW-CULLING configured="
+                    + softwareCameraGuardRenderables + " enabled=" + v85MeasuredModel);
         }
         Celine3DDiagnostics.record(appContext, "REN-312", "GLB Ressourcen geladen", "loadResources OK");
         if (v85MeasuredModel) {
@@ -661,7 +693,8 @@ public final class Celine3DView extends FrameLayout {
                 + " pan=" + panX + "," + panY + " viewport=" + width + "," + height
                 + " surface=" + softwareCameraProofEpoch.surface + " render=" + softwareCameraProofEpoch.render
                 + " view=" + Integer.toUnsignedString(System.identityHashCode(this))
-                + " culling=" + softwareCameraGuardRenderables + " measured=" + measured + " orbit=" + orbit;
+                + " culling=" + softwareCameraGuardRenderables + " cullingEnabled=" + v85MeasuredModel
+                + " measured=" + measured + " orbit=" + orbit;
     }
 
     private void publishSoftwareCameraProof(CelineFrameReadinessV85.Frame ready, String detail) {

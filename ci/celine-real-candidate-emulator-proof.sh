@@ -9,6 +9,33 @@ EXPECT_MEASURED_V85="${CELINE_EXPECT_MEASURED_V85:-false}"
 MEASURED_V85_SHA="f54ce849fae239e2a4c6343508f5facb18c6a14c5e6ae6a88e05a913a0e57bc2"
 
 api29_capture_pid=
+# Bounded supplemental diagnostics, never a substitute for PixelCopy or a
+# lifecycle PASS. Keep host and guest observations separately labelled.
+memory_snapshot() {
+  local phase="$1" adb_bin
+  adb_bin="$(command -v adb)" || return 0
+  {
+    printf '\nMEMORY_PHASE=%s UTC=%s\n' "$phase" "$(date -u +%FT%TZ)"
+    echo HOST_PROC_MEMINFO
+    cat /proc/meminfo || echo HOST_MEMINFO_UNAVAILABLE
+    echo HOST_CGROUP_EVENTS
+    cat /sys/fs/cgroup/memory.events || echo HOST_CGROUP_EVENTS_UNAVAILABLE
+    echo HOST_EMULATOR_RSS_KIB
+    ps -eo pid,rss,vsz,comm | grep -E '(^ *PID|qemu|emulator)' || true
+    echo GUEST_PROC_MEMINFO
+    if timeout --kill-after=1s 5s "$adb_bin" shell cat /proc/meminfo; then
+      echo GUEST_MEMINFO_RC=0
+    else
+      echo "GUEST_MEMINFO_RC=$?"
+    fi
+    if [[ "$phase" == final ]]; then
+      echo GUEST_APP_MEMINFO
+      timeout --kill-after=1s 5s "$adb_bin" shell dumpsys meminfo "$PACKAGE" || echo "GUEST_APP_MEMINFO_RC=$?"
+      echo GUEST_SURFACE_LIST
+      timeout --kill-after=1s 5s "$adb_bin" shell dumpsys SurfaceFlinger --list || echo "GUEST_SURFACE_LIST_RC=$?"
+    fi
+  } >> real-candidate-memory-v85.txt 2>&1
+}
 collect() {
   local rc="$1"
   if [[ -n "$api29_capture_pid" ]]; then
@@ -26,6 +53,7 @@ collect() {
       rm -f real-candidate-failure.png.tmp
     fi
   fi
+  if [[ "$EXPECT_MEASURED_V85" == true ]]; then memory_snapshot final || true; fi
 }
 trap 'rc=$?; collect "$rc" || true; exit "$rc"' EXIT
 : > real-candidate-image-check-rcs.txt
@@ -167,6 +195,7 @@ PRIVATE_MODEL="$(adb shell "run-as $PACKAGE sh -c 'test -e files/models/celine.g
 [[ "$PRIVATE_MODEL" = "no" ]] || fail "private candidate unexpectedly present before APK-source proof"
 
 adb shell pm grant "$PACKAGE" android.permission.RECORD_AUDIO || true
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then memory_snapshot before-activity || true; fi
 if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
   "$ADB_BIN" logcat -v threadtime '*:V' > real-candidate-api29-post-install-logcat.txt 2> real-candidate-api29-post-install-logcat.stderr &
   api29_capture_pid=$!
@@ -178,6 +207,7 @@ wait_for_log 'V61-110' 'packaged production rig-scale correction'
 if [[ "$EXPECT_MEASURED_V85" == true ]]; then
   wait_for_log 'V85-101' 'v85 authored lit material path'
   wait_for_log 'V85-110' 'v85 measured standing owner'
+  memory_snapshot measured-owner || true
 else
   wait_for_log 'V39-150' 'packaged production texture binding'
   wait_for_log 'V75-160' 'v75 semantic material ownership after V39'

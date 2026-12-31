@@ -356,6 +356,7 @@ jobs:
             real-candidate-api29-install.txt
             real-candidate-api29-post-install-logcat.txt
             real-candidate-api29-post-install-logcat.stderr
+            real-candidate-memory-v85.txt
             real-candidate-camera-v85-*.log
             real-candidate-camera-v85-frames.txt
             real-candidate-zoom-call-101.png
