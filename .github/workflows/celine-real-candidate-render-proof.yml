@@ -239,7 +239,7 @@ jobs:
           profile: pixel_2
           target: default
           disable-animations: true
-          emulator-options: -no-window -gpu ${{ matrix.api-level == 29 && 'swiftshader' || 'swangle' }} -noaudio -no-boot-anim -camera-back none -camera-front none -no-metrics
+          emulator-options: -no-window -gpu ${{ matrix.api-level == 29 && 'swiftshader' || 'swangle' }} -noaudio -no-boot-anim -camera-back none -camera-front none -no-metrics ${{ matrix.api-level == 29 && '-memory 4096' || '' }}
           script: >-
             timeout "$(if [ "$ROOM_EXACT_BASELINE" = true ]; then echo 1050s; else echo 300s; fi)" bash -lc 'set -euo pipefail;
             if [[ "$ROOM_EXACT_BASELINE" == true ]]; then test "$(adb shell getprop ro.build.version.sdk | tr -d "\r")" = "$EXPECTED_EMULATOR_API"; fi;

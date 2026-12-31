@@ -311,7 +311,58 @@ public final class Celine3DView extends FrameLayout {
     static boolean usesSoftwareRenderThread() { return SOFTWARE_EMULATOR; }
     boolean softwareCallStage() { return softwareCallStage; }
     boolean hasV85MeasuredModel() { return v85MeasuredModel; }
-    void enableV85StandingPresentation() { v85StandingPresentation = true; }
+    void enableV85StandingPresentation() {
+        if (v85StandingPresentation) return;
+        // Exact SHA-bound production rig only. gltfio imports POSITION accessor
+        // bounds before skinning. The source char1 mesh sits under Armature scale
+        // .01, but its joint matrices produce ~170 mesh-local units of height
+        // (not 1.7). The tiny imported box is wholly below the CALL frustum
+        // at raw zoom 1.20 (#1928). Do not disable culling or modify transforms.
+        // Original indexed vertices, inverse binds, fixed bone translations,
+        // upper/lower bone rotation envelopes and all 15 morph deltas at
+        // weights in [0,1] give a conservative radius 126.656 mesh-local units
+        // about Hips (0.732519,97.690727,4.610474). Round outward to 130.
+        // This is a conservative AABB, not the visible model geometry.
+        if (!v85MeasuredModel || asset == null || engine == null) {
+            throw new IllegalStateException("Measured v85 bounds require exact loaded rig");
+        }
+        RenderableManager manager = engine.getRenderableManager();
+        int mesh = asset.getFirstEntityByName("char1");
+        if (mesh == 0 || !manager.hasComponent(mesh) || countRenderables(asset) != 1) {
+            throw new IllegalStateException("Measured v85 char1 renderable identity mismatch");
+        }
+        int instance = manager.getInstance(mesh);
+        if (instance == 0) throw new IllegalStateException("Measured v85 renderable missing");
+        Box previous = manager.getAxisAlignedBoundingBox(instance, new Box());
+        float[] c = previous.getCenter();
+        float[] h = previous.getHalfExtent();
+        float[] center = {0.732519f, 97.690727f, 4.610474f};
+        float[] half = {130f, 130f, 130f};
+        // Preserve any larger valid native bounds rather than shrinking them.
+        for (int i = 0; i < 3; i++) {
+            if (!Float.isFinite(c[i]) || !Float.isFinite(h[i]) || h[i] < 0f) {
+                throw new IllegalStateException("Invalid measured v85 imported bounds");
+            }
+            half[i] = Math.max(half[i], Math.abs(c[i] - center[i]) + h[i]);
+            if (!Float.isFinite(half[i])) throw new IllegalStateException("Invalid v85 envelope");
+        }
+        manager.setAxisAlignedBoundingBox(instance, new Box(center, half));
+        Box applied = manager.getAxisAlignedBoundingBox(instance, new Box());
+        float[] ac = applied.getCenter();
+        float[] ah = applied.getHalfExtent();
+        for (int i = 0; i < 3; i++) {
+            if (!Float.isFinite(ac[i]) || !Float.isFinite(ah[i])
+                    || Math.abs(ac[i] - center[i]) > 0.001f || ah[i] < half[i] - 0.001f) {
+                throw new IllegalStateException("Measured v85 native bounds readback mismatch");
+            }
+        }
+        android.util.Log.i("Celine3D", "V85-AVATAR-BOUNDS source=" + CelineMeasuredPresentationV85.MEASURED_SHA256
+                + " entity=" + mesh + " previousCenter=" + java.util.Arrays.toString(c)
+                + " previousHalf=" + java.util.Arrays.toString(h)
+                + " appliedCenter=" + java.util.Arrays.toString(ac)
+                + " appliedHalf=" + java.util.Arrays.toString(ah));
+        v85StandingPresentation = true;
+    }
     boolean hasV85SharedDirectional() {
         return scene != null && lightEntity != 0 && scene.hasEntity(lightEntity);
     }

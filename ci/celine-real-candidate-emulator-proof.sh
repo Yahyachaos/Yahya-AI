@@ -20,6 +20,18 @@ memory_snapshot() {
     cat /proc/meminfo || echo HOST_MEMINFO_UNAVAILABLE
     echo HOST_CGROUP_EVENTS
     cat /sys/fs/cgroup/memory.events || echo HOST_CGROUP_EVENTS_UNAVAILABLE
+    echo HOST_SELF_CGROUP
+    cat /proc/self/cgroup || true
+    echo HOST_CGROUP_V1_MEMORY
+    for f in /sys/fs/cgroup/memory/memory.oom_control /sys/fs/cgroup/memory/memory.failcnt /sys/fs/cgroup/memory/memory.limit_in_bytes; do
+      if [[ -r "$f" ]]; then printf '%s\n' "$f"; cat "$f" || true; fi
+    done
+    echo HOST_KERNEL_OOM_DIAGNOSTIC
+    if kernel_log="$(timeout --kill-after=1s 4s sudo -n dmesg 2>/dev/null)"; then
+      printf '%s\n' "$kernel_log" | grep -Ei 'out of memory|oom-kill|killed process|oom_reaper' | tail -40 || true
+    else
+      echo HOST_KERNEL_LOG_UNAVAILABLE
+    fi
     echo HOST_EMULATOR_RSS_KIB
     ps -eo pid,rss,vsz,comm | grep -E '(^ *PID|qemu|emulator)' || true
     echo GUEST_PROC_MEMINFO
