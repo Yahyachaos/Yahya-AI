@@ -50,6 +50,11 @@ memory_snapshot() {
 }
 collect() {
   local rc="$1"
+  # Snapshot the observed emulator process before any ADB collection or
+  # runner cleanup; the supervisor records actual child exit independently.
+  if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+    bash ci/celine-api29-emulator-observer.sh snapshot "lifecycle-exit-$rc" || true
+  fi
   if [[ -n "$api29_capture_pid" ]]; then
     kill "$api29_capture_pid" 2>/dev/null || true
     wait "$api29_capture_pid" 2>/dev/null || true
@@ -72,6 +77,9 @@ trap 'rc=$?; collect "$rc" || true; exit "$rc"' EXIT
 
 fail() {
   echo "ERROR: $*"
+  if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+    bash ci/celine-api29-emulator-observer.sh snapshot failure-before-adb-dump || true
+  fi
   adb logcat -d | grep -E 'de\.yahya\.ai|Filament|gltfio|FATAL EXCEPTION|SIGABRT|V80-|V79-|V76-|V75-|V74-|V70-|V62-|V61-|V60-|V39-|CTL-|REN-|VIS-' | tail -300 || true
   exit 1
 }

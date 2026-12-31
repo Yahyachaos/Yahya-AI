@@ -765,19 +765,18 @@ public final class Celine3DView extends FrameLayout {
                 : CelineCallUpperBodyPresenceV55.isCallStage(this);
         double aspect = (double) width / (double) height;
         boolean measured = v85StandingPresentation;
-        double focal = measured ? CelineMeasuredPresentationV85.focalLength(callStage, aspect)
+        float rawZoom = cameraZoom;
+        double focal = measured ? CelineMeasuredPresentationV85.focalLength(callStage, aspect, rawZoom)
                 : REFERENCE_FOCAL_LENGTH_MM;
         double refEyeX = measured ? CelineMeasuredPresentationV85.EYE_X : REFERENCE_EYE_X;
         double refEyeY = measured ? CelineMeasuredPresentationV85.EYE_Y : REFERENCE_EYE_Y;
         double refEyeZ = measured ? CelineMeasuredPresentationV85.EYE_Z : REFERENCE_EYE_Z;
         double refTargetX = measured ? CelineMeasuredPresentationV85.ROOT_X : REFERENCE_TARGET_X;
         double refTargetY = measured
-                ? (callStage ? CelineMeasuredPresentationV85.CALL_TARGET_Y
-                    : CelineMeasuredPresentationV85.HOME_TARGET_Y) : REFERENCE_TARGET_Y;
+                ? CelineMeasuredPresentationV85.targetHeight(callStage, rawZoom) : REFERENCE_TARGET_Y;
         double refTargetZ = measured ? CelineMeasuredPresentationV85.ROOT_Z : REFERENCE_TARGET_Z;
         camera.setLensProjection(focal, aspect, 0.05, 1000.0);
         float baseZoom = callStage ? CALL_REFERENCE_BASE_ZOOM : 1.0f;
-        float rawZoom = cameraZoom;
         float normalizedZoom = Math.max(0.10f, rawZoom / baseZoom);
         double inverseZoom = 1.0 / normalizedZoom;
         double panX = S25_PRESENTATION_XZ_SIGN * cameraPanX * 0.28;

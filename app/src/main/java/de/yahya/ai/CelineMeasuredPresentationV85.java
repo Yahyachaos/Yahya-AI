@@ -18,7 +18,7 @@ final class CelineMeasuredPresentationV85 {
     static final float SOLE_LIFT_M = 0.05214612f;
     static final float YAW_DEG = 150.0f;
     static final double EYE_X = -0.20;
-    static final double EYE_Y = 1.95;
+    static final double EYE_Y = 1.65;
     static final double EYE_Z = -1.30;
     static final double HOME_TARGET_Y = 0.935;
     static final double CALL_TARGET_Y = 1.36;
@@ -49,11 +49,30 @@ final class CelineMeasuredPresentationV85 {
     }
 
     static double focalLength(boolean call, double aspect) {
-        if (!Double.isFinite(aspect) || aspect <= 0.0) {
-            throw new IllegalArgumentException("Invalid presentation aspect");
+        return focalLength(call, aspect, call ? 0.70 : 1.0);
+    }
+
+    // Camera-only candidate following the real #1930 normal/head/face
+    // shortfall. In addition to dolly, progressively narrow the lens and
+    // track the standing head. The existing user zoom range is unchanged.
+    static double focalLength(boolean call, double aspect, double rawZoom) {
+        if (!Double.isFinite(aspect) || aspect <= 0.0 || !Double.isFinite(rawZoom)) {
+            throw new IllegalArgumentException("Invalid presentation aspect or zoom");
         }
-        // Keep horizontal framing of the measured .45 aspect on narrower
-        // viewports; larger ones retain the measured vertical focal length.
-        return (call ? 15.0 : 14.0) * Math.min(1.0, aspect / MEASURED_ASPECT);
+        double lens = call ? callRamp(rawZoom, 15.0, 18.0, 26.0, 36.0) : 13.0;
+        return lens * Math.min(1.0, aspect / MEASURED_ASPECT);
+    }
+
+    static double targetHeight(boolean call, double rawZoom) {
+        if (!Double.isFinite(rawZoom)) throw new IllegalArgumentException("Invalid presentation zoom");
+        return call ? callRamp(rawZoom, CALL_TARGET_Y, 1.38, 1.53, 1.63) : HOME_TARGET_Y;
+    }
+
+    private static double callRamp(double zoom, double base, double normal, double head, double face) {
+        if (zoom <= 0.70) return base;
+        if (zoom <= 1.20) return base + (normal - base) * ((zoom - 0.70) / 0.50);
+        if (zoom <= 1.35) return normal + (head - normal) * ((zoom - 1.20) / 0.15);
+        if (zoom <= 1.50) return head + (face - head) * ((zoom - 1.35) / 0.15);
+        return face;
     }
 }

@@ -239,6 +239,7 @@ jobs:
           profile: pixel_2
           target: default
           disable-animations: true
+          pre-emulator-launch-script: bash ci/celine-api29-emulator-observer.sh install
           emulator-options: -no-window -gpu ${{ matrix.api-level == 29 && 'swiftshader' || 'swangle' }} -noaudio -no-boot-anim -camera-back none -camera-front none -no-metrics ${{ matrix.api-level == 29 && '-memory 4096' || '' }}
           script: >-
             timeout "$(if [ "$ROOM_EXACT_BASELINE" = true ]; then echo 1050s; else echo 300s; fi)" bash -lc 'set -euo pipefail;
@@ -279,6 +280,11 @@ jobs:
             timeout --kill-after=5s 300s bash ci/celine-camera-zoom-emulator-proof.sh;
             timeout --kill-after=5s 300s bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb;
             fi'
+
+      - name: Preserve API29 observer results and restore ephemeral SDK launcher
+        if: always()
+        shell: bash
+        run: bash ci/celine-api29-emulator-observer.sh restore
 
       - name: Require captured S25 native baseline evidence (not a visual acceptance decision)
         if: ${{ always() && (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == '0b5bfb11f507bbe373514873976a01014f53c647')) }}
@@ -357,6 +363,7 @@ jobs:
             real-candidate-api29-post-install-logcat.txt
             real-candidate-api29-post-install-logcat.stderr
             real-candidate-memory-v85.txt
+            real-candidate-api29-host/
             real-candidate-camera-v85-*.log
             real-candidate-camera-v85-frames.txt
             real-candidate-zoom-call-101.png

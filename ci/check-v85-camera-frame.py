@@ -46,10 +46,21 @@ def validate(log, nonce, stage, requested, expected):
     width, height = map(int, fields['viewport'].split(','))
     measured = fields['measured'] == 'true'
     require(fields['cullingEnabled'] == ('true' if measured else 'false'), 'avatar culling policy mismatch')
-    focal = (15. if stage == 'CALL' else 14.) * min(1., (width / height) / .45) if measured else 7.5
+    # Mirror the new measured production camera contract, not the pixel gate.
+    # All actual nonce, epoch, pose, clamp and screenshot checks remain.
+    def call_ramp(values):
+        points = (.70, 1.20, 1.35, 1.50)
+        if raw <= points[0]:
+            return values[0]
+        for i in range(1, len(points)):
+            if raw <= points[i]:
+                t = (raw - points[i-1]) / (points[i] - points[i-1])
+                return values[i-1] + t * (values[i] - values[i-1])
+        return values[-1]
+    focal = (call_ramp((15., 18., 26., 36.)) if stage == 'CALL' else 13.) * min(1., (width / height) / .45) if measured else 7.5
     require(close(scalar(fields['focal']), focal), 'applied focal length differs')
-    ref_eye = (-.2, 1.95, -1.3) if measured else (-.45, 1.2, -.77)
-    ref_target = (-1.4, 1.36 if stage == 'CALL' else .935, -.24) if measured else (-.05, 1.02, -.3)
+    ref_eye = (-.2, 1.65, -1.3) if measured else (-.45, 1.2, -.77)
+    ref_target = (-1.4, call_ramp((1.36, 1.38, 1.53, 1.63)) if stage == 'CALL' else .935, -.24) if measured else (-.05, 1.02, -.3)
     pan = vector(fields['pan'], 2)
     target = vector(fields['target'], 3); eye = vector(fields['eye'], 3)
     predicted_target = (ref_target[0] + pan[0], ref_target[1] + pan[1], ref_target[2])
