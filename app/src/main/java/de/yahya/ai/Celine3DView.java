@@ -7,6 +7,7 @@ import android.opengl.Matrix;
 import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
@@ -151,6 +152,11 @@ public final class Celine3DView extends FrameLayout {
     private volatile SwapChain swapChain;
     private volatile boolean running;
     private boolean firstFrameLogged;
+    // UI publishes generations; the Engine owner publishes only an actually submitted,
+    // fully initialized frame for the applied viewport in that generation.
+    private volatile int appliedSurfaceSerial = -1;
+    private volatile boolean initializationComplete;
+    private volatile CelineFrameReadinessV85.Frame presentedFrame;
     private volatile Throwable renderError;
     private volatile float speechEnergy;
     private volatile float lookX;
@@ -182,9 +188,11 @@ public final class Celine3DView extends FrameLayout {
                 if (swapChain == null || !isSurfaceReady()) return;
                 updateLivePose(frameTimeNanos);
                 updateCameraPresence(frameTimeNanos);
+                CelineFrameReadinessV85.Frame ready = readyFrameCandidate();
                 if (renderer.beginFrame(swapChain, frameTimeNanos)) {
                     renderer.render(filamentView);
                     renderer.endFrame();
+                    publishCompletedFrame(ready);
                     if (!firstFrameLogged) {
                         firstFrameLogged = true;
                         Celine3DDiagnostics.record(appContext, "REN-331", "Erster Filament-Frame gerendert",
@@ -221,9 +229,11 @@ public final class Celine3DView extends FrameLayout {
                 long frameNanos = System.nanoTime();
                 updateLivePose(frameNanos);
                 updateCameraPresence(frameNanos);
+                CelineFrameReadinessV85.Frame ready = readyFrameCandidate();
                 if (renderer.beginFrame(swapChain, frameNanos)) {
                     renderer.render(filamentView);
                     renderer.endFrame();
+                    publishCompletedFrame(ready);
                     if (!firstFrameLogged) {
                         firstFrameLogged = true;
                         Celine3DDiagnostics.record(appContext, "REN-331",
@@ -355,8 +365,8 @@ public final class Celine3DView extends FrameLayout {
         surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder holder) {
                 Celine3DDiagnostics.record(appContext, "REN-320", "Surface created", "valid=" + isSurfaceReady());
+                final int serial = ++softwareSurfaceSerial;
                 if (SOFTWARE_EMULATOR) {
-                    final int serial = ++softwareSurfaceSerial;
                     softwareSurfaceValid = true;
                     softwareRenderHandler.post(() -> {
                         if (serial != softwareSurfaceSerial) return;
@@ -379,8 +389,8 @@ public final class Celine3DView extends FrameLayout {
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
                 Celine3DDiagnostics.record(appContext, "REN-322", "Surface changed",
                         width + "x" + height + " format=" + format);
+                final int serial = ++softwareSurfaceSerial;
                 if (SOFTWARE_EMULATOR) {
-                    final int serial = ++softwareSurfaceSerial;
                     softwareWidth = width;
                     softwareHeight = height;
                     softwareSurfaceValid = true;
@@ -389,6 +399,9 @@ public final class Celine3DView extends FrameLayout {
                         try {
                             if (swapChain == null) createSwapChain(holder);
                             resizeViewport(width, height);
+                            if (width > 0 && height > 0 && swapChain != null && renderError == null) {
+                                appliedSurfaceSerial = serial;
+                            }
                         } catch (Throwable error) {
                             renderError = error;
                             Celine3DDiagnostics.error(appContext, "REN-396",
@@ -400,6 +413,9 @@ public final class Celine3DView extends FrameLayout {
                 try {
                     if (swapChain == null) createSwapChain(holder);
                     resizeViewport(width, height);
+                    if (width > 0 && height > 0 && swapChain != null && renderError == null) {
+                        appliedSurfaceSerial = serial;
+                    }
                 } catch (Throwable error) {
                     renderError = error;
                     Celine3DDiagnostics.error(appContext, "REN-396", "Viewport/SwapChain FEHLER", error);
@@ -408,8 +424,8 @@ public final class Celine3DView extends FrameLayout {
 
             @Override public void surfaceDestroyed(SurfaceHolder holder) {
                 Celine3DDiagnostics.record(appContext, "REN-323", "Surface destroyed", "stop/destroy swapchain");
+                ++softwareSurfaceSerial;
                 if (SOFTWARE_EMULATOR) {
-                    ++softwareSurfaceSerial;
                     softwareSurfaceValid = false;
                     softwareRenderHandler.post(() -> destroySwapChain());
                     return;
@@ -520,6 +536,7 @@ public final class Celine3DView extends FrameLayout {
 
         Celine3DDiagnostics.record(appContext, "REN-317", "Filament client thread owner",
                 SOFTWARE_EMULATOR ? "Celine-Filament-Render: adopted Engine + all frames" : "Android UI");
+        initializationComplete = true;
     }
 
     private int countRenderables(FilamentAsset loadedAsset) {
@@ -801,48 +818,174 @@ public final class Celine3DView extends FrameLayout {
         return m == null || m.trim().isEmpty() ? e.getClass().getSimpleName() : m;
     }
 
-    public void verifyVisibleFrame(Handler handler, VisibilityCallback callback) {
-        Celine3DDiagnostics.record(appContext, "VIS-400", "PixelCopy-Sichtbarkeitstest gestartet", "35 Versuche max");
-        probeVisibleFrame(handler, callback, 35);
+    // For the measured production candidate, a valid Surface alone is not
+    // sufficient: the exact room and the measured rig must both be attached.
+    // Other model/lab paths retain their existing non-room behavior.
+    private Object readyRoomIdentity() {
+        if (!initializationComplete) return null;
+        if (v85MeasuredModel && getContext() instanceof MainActivity) {
+            if (!v85StandingPresentation || !CelineRoomEnvironmentV80.isActive(this)) return null;
+            return CelineRoomEnvironmentV80.getWorldContract(this);
+        }
+        return this;
     }
 
-    private void probeVisibleFrame(Handler handler, VisibilityCallback callback, int remaining) {
+    private boolean frameEpochCurrent(CelineFrameReadinessV85.Frame frame) {
+        return frame != null && running && renderError == null && swapChain != null
+                && appliedSurfaceSerial == softwareSurfaceSerial
+                && frame.matches(softwareSurfaceSerial, softwareRenderSerial, readyRoomIdentity());
+    }
+
+    // Both native paths invoke this on their adopted owner before beginFrame.
+    private CelineFrameReadinessV85.Frame readyFrameCandidate() {
+        if (!isFilamentOwnerThread() || !running || renderError != null || swapChain == null) return null;
+        int surface = softwareSurfaceSerial;
+        int render = softwareRenderSerial;
+        if (appliedSurfaceSerial != surface) return null;
+        Object room = readyRoomIdentity();
+        if (room == null) return null;
+        CelineFrameReadinessV85.Frame previous = presentedFrame;
+        if (previous != null && previous.matches(surface, render, room)) return previous;
+        return new CelineFrameReadinessV85.Frame(surface, render, room);
+    }
+
+    // endFrame is only evidence that this epoch submitted a frame, NOT pixel
+    // visibility. PixelCopy must still succeed with the original threshold.
+    private void publishCompletedFrame(CelineFrameReadinessV85.Frame frame) {
+        if (frame == null || !frameEpochCurrent(frame) || presentedFrame == frame) return;
+        presentedFrame = frame;
+        Celine3DDiagnostics.record(appContext, "VIS-402", "Initialisierter Filament-Frame eingereicht",
+                "surfaceGeneration=" + frame.surface + " renderGeneration=" + frame.render);
+    }
+
+    private CelineFrameReadinessV85.Frame currentReadyFrame() {
+        CelineFrameReadinessV85.Frame frame = presentedFrame;
+        return isAttachedToWindow() && getWidth() > 0 && getHeight() > 0
+                && isSurfaceReady() && frameEpochCurrent(frame) ? frame : null;
+    }
+
+    public void verifyVisibleFrame(Handler handler, VisibilityCallback callback) {
         if (callback == null) return;
-        if (renderError != null || remaining <= 0) {
-            Celine3DDiagnostics.record(appContext, "VIS-499", "Sichtbarkeitstest beendet",
-                    "renderError=" + getRenderFailureReason() + " remaining=" + remaining);
-            callback.onResult(false);
-            return;
-        }
-        if (!isAttachedToWindow() || getWidth() <= 0 || getHeight() <= 0 || !running || !isSurfaceReady()) {
-            if (remaining == 35 || remaining <= 1) {
-                Celine3DDiagnostics.record(appContext, "VIS-401", "Warte auf renderfähige Surface",
-                        "attached=" + isAttachedToWindow() + " size=" + getWidth() + "x" + getHeight() +
-                                " running=" + running + " surface=" + isSurfaceReady() + " remaining=" + remaining);
-            }
-            handler.postDelayed(() -> probeVisibleFrame(handler, callback, remaining - 1), 250L);
-            return;
+        Celine3DDiagnostics.record(appContext, "VIS-400", "PixelCopy-Sichtbarkeitstest gestartet",
+                "initMs=" + CelineFrameReadinessV85.INIT_MS + " samplingMs="
+                        + CelineFrameReadinessV85.SAMPLE_MS + " actualSamplesMax="
+                        + CelineFrameReadinessV85.MAX_SAMPLES);
+        new VisibilityProbe(handler, callback).run();
+    }
+
+    // UI-handler-owned state, no synchronous wait on the native render owner.
+    // Watchdog ticks continue even while PixelCopy owns a bitmap; a timed-out
+    // request never recycles that bitmap before the actual copy callback.
+    private final class VisibilityProbe implements Runnable {
+        final Handler handler;
+        final VisibilityCallback callback;
+        final CelineFrameReadinessV85.Probe state =
+                new CelineFrameReadinessV85.Probe(SystemClock.elapsedRealtime());
+        int attachedRender = -1;
+        boolean inFlight;
+
+        VisibilityProbe(Handler handler, VisibilityCallback callback) {
+            this.handler = handler;
+            this.callback = callback;
         }
 
-        final Bitmap sample = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
-        try {
-            PixelCopy.request(surfaceView, sample, result -> {
-                int[] stats = modelPixelStats(sample);
-                boolean visible = result == PixelCopy.SUCCESS && stats[0] >= stats[1];
-                if (visible || remaining <= 1 || result != PixelCopy.SUCCESS) {
-                    Celine3DDiagnostics.record(appContext, visible ? "VIS-450" : "VIS-498",
-                            visible ? "3D-Pixel erkannt" : "PixelCopy ohne bestätigte 3D-Pixel",
-                            "pixelCopy=" + result + " bright=" + stats[0] + " required=" + stats[1] + " remaining=" + remaining);
+        private boolean invalidAttachment() {
+            return renderError != null || (attachedRender != -1 &&
+                    (!isAttachedToWindow() || !running || attachedRender != softwareRenderSerial));
+        }
+
+        private void finish(boolean visible, String reason) {
+            if (!state.finish()) return;
+            handler.removeCallbacks(this);
+            try {
+                Celine3DDiagnostics.record(appContext, visible ? "VIS-450" : "VIS-499",
+                        visible ? "3D-Pixel erkannt" : "Sichtbarkeitstest beendet",
+                        reason + " remaining=" + state.remaining);
+            } finally {
+                callback.onResult(visible);
+            }
+        }
+
+        @Override public void run() {
+            if (state.terminal) return;
+            long now = SystemClock.elapsedRealtime();
+            if (invalidAttachment()) {
+                finish(false, "fatal/stale/detached");
+                return;
+            }
+            if (attachedRender == -1 && isAttachedToWindow() && running) {
+                attachedRender = softwareRenderSerial;
+            }
+            if (state.expired(now)) {
+                finish(false, state.frame == null ? "initialization deadline" : "pixel deadline");
+                return;
+            }
+            CelineFrameReadinessV85.Frame current = currentReadyFrame();
+            if (state.frame == null && state.bind(current, now)) {
+                Celine3DDiagnostics.record(appContext, "VIS-401", "Pixelphase nach vollständigem Frame",
+                        "surfaceGeneration=" + current.surface + " renderGeneration=" + current.render);
+            }
+            if (state.frame != null) {
+                if (current != state.frame) {
+                    finish(false, "surface/room generation changed");
+                    return;
                 }
+                if (!inFlight) {
+                    if (!state.takeSample(now)) {
+                        finish(false, "pixel attempts exhausted");
+                        return;
+                    }
+                    requestSample();
+                }
+            }
+            if (!state.terminal && !handler.postDelayed(this, 250L)) {
+                finish(false, "visibility watchdog rejected");
+            }
+        }
+
+        private void requestSample() {
+            final Bitmap sample;
+            try {
+                sample = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888);
+            } catch (Throwable error) {
+                finish(false, "pixel allocation failed: " + error.getClass().getSimpleName());
+                return;
+            }
+            inFlight = true;
+            try {
+                PixelCopy.request(surfaceView, sample, result -> {
+                    inFlight = false;
+                    boolean visible = false;
+                    String detail = "pixelCopy=" + result;
+                    try {
+                        if (state.terminal) return;
+                        int[] stats = modelPixelStats(sample);
+                        visible = result == PixelCopy.SUCCESS && stats[0] >= stats[1];
+                        detail += " bright=" + stats[0] + " required=" + stats[1];
+                    } catch (Throwable error) {
+                        finish(false, "pixel evaluation failed: " + error.getClass().getSimpleName());
+                        return;
+                    } finally {
+                        sample.recycle();
+                    }
+                    if (invalidAttachment() || !state.canAccept(currentReadyFrame(),
+                            SystemClock.elapsedRealtime())) {
+                        finish(false, "stale/fatal/late pixel callback");
+                    } else if (visible) {
+                        finish(true, detail);
+                    } else {
+                        Celine3DDiagnostics.record(appContext, "VIS-498",
+                                "PixelCopy ohne bestätigte 3D-Pixel",
+                                detail + " remaining=" + state.remaining);
+                        if (state.remaining <= 0) finish(false, detail);
+                    }
+                }, handler);
+            } catch (Throwable error) {
+                inFlight = false;
                 sample.recycle();
-                if (visible) callback.onResult(true);
-                else if (remaining <= 1 || renderError != null) callback.onResult(false);
-                else handler.postDelayed(() -> probeVisibleFrame(handler, callback, remaining - 1), 250L);
-            }, handler);
-        } catch (Throwable e) {
-            sample.recycle();
-            if (remaining <= 1) Celine3DDiagnostics.error(appContext, "VIS-497", "PixelCopy Exception", e);
-            handler.postDelayed(() -> probeVisibleFrame(handler, callback, remaining - 1), 250L);
+                Celine3DDiagnostics.error(appContext, "VIS-497", "PixelCopy Exception", error);
+                if (state.remaining <= 0) finish(false, "pixel request attempts exhausted");
+            }
         }
     }
 
@@ -865,9 +1008,12 @@ public final class Celine3DView extends FrameLayout {
             running = true;
             Celine3DDiagnostics.record(appContext, "REN-330", "Rendering gestartet",
                     SOFTWARE_EMULATOR ? "serialized Filament worker" : "Choreographer callback aktiv");
+            final int serial = ++softwareRenderSerial;
             if (SOFTWARE_EMULATOR) {
-                final int serial = ++softwareRenderSerial;
-                softwareRenderHandler.post(() -> renderSoftwareFrame(serial));
+                if (!softwareRenderHandler.post(() -> renderSoftwareFrame(serial))) {
+                    running = false;
+                    renderError = new IllegalStateException("Filament owner rejected frame start");
+                }
             } else {
                 choreographer.postFrameCallback(frameCallback);
             }
@@ -876,11 +1022,8 @@ public final class Celine3DView extends FrameLayout {
 
     public void stopRendering() {
         running = false;
-        if (SOFTWARE_EMULATOR) {
-            ++softwareRenderSerial;
-        } else {
-            choreographer.removeFrameCallback(frameCallback);
-        }
+        ++softwareRenderSerial;
+        if (!SOFTWARE_EMULATOR) choreographer.removeFrameCallback(frameCallback);
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {

@@ -1,0 +1,58 @@
+package de.yahya.ai;
+
+/** Readiness admission is separate from the unchanged real-pixel sampling budget. */
+final class CelineFrameReadinessV85 {
+    static final long INIT_MS = 25_000L;
+    static final long SAMPLE_MS = 15_000L;
+    static final int MAX_SAMPLES = 35;
+
+    static final class Frame {
+        final int surface, render;
+        final Object room;
+        Frame(int surface, int render, Object room) {
+            this.surface = surface;
+            this.render = render;
+            this.room = room;
+        }
+        boolean matches(int surface, int render, Object room) {
+            return this.surface == surface && this.render == render && this.room == room;
+        }
+    }
+
+    static final class Probe {
+        final long initDeadline, overallDeadline;
+        long sampleDeadline;
+        Frame frame;
+        int remaining = MAX_SAMPLES;
+        boolean terminal;
+
+        Probe(long now) {
+            initDeadline = now + INIT_MS;
+            overallDeadline = initDeadline + SAMPLE_MS;
+        }
+        boolean expired(long now) {
+            return now >= (frame == null ? initDeadline : sampleDeadline);
+        }
+        boolean bind(Frame ready, long now) {
+            if (terminal || frame != null || ready == null || expired(now)) return false;
+            frame = ready;
+            sampleDeadline = Math.min(overallDeadline, now + SAMPLE_MS);
+            return true;
+        }
+        boolean takeSample(long now) {
+            if (terminal || frame == null || expired(now) || remaining <= 0) return false;
+            remaining--;
+            return true;
+        }
+        boolean canAccept(Frame current, long now) {
+            return !terminal && frame != null && frame == current && !expired(now);
+        }
+        boolean finish() {
+            if (terminal) return false;
+            terminal = true;
+            return true;
+        }
+    }
+
+    private CelineFrameReadinessV85() {}
+}

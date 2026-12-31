@@ -100,7 +100,50 @@ if [[ "$EXPECT_MEASURED_V85" == true ]]; then
   [[ "$CANDIDATE_SHA" = "$MEASURED_V85_SHA" ]] || fail "v85 exact candidate mismatch"
 fi
 
-adb install -r "$APK"
+# API29 has twice lost its emulator during streamed installation. Isolate
+# transport and PackageManager rather than blindly extending the outer timeout.
+# Keep the ordinary path for other targets. No retry or streaming fallback.
+if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+  api29_install_phase() {
+    local label="$1" rc
+    shift
+    echo "API29_INSTALL_BEGIN $label"
+    if "$@"; then
+      echo "API29_INSTALL_END $label rc=0"
+    else
+      rc=$?
+      echo "API29_INSTALL_END $label rc=$rc"
+      return "$rc"
+    fi
+  }
+  [[ "$(timeout 10s adb get-state)" == device ]] || exit 1
+  [[ "$(timeout 10s adb shell getprop ro.build.version.sdk | tr -d '\r')" == 29 ]] || exit 1
+  remote="/data/local/tmp/celine-native-proof-$$.apk"
+  apk_bytes="$(wc -c < "$APK" | tr -d ' ')"
+  apk_sha="$(sha256sum "$APK" | awk '{print $1}')"
+  [[ "$apk_bytes" =~ ^[1-9][0-9]*$ && "$apk_sha" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  api29_install_phase push timeout 90s adb push "$APK" "$remote"
+  remote_bytes="$(timeout 10s adb shell stat -c %s "$remote" | tr -d '\r')"
+  remote_hash="$(timeout 30s adb shell sha256sum "$remote" | tr -d '\r')"
+  [[ "$remote_bytes" == "$apk_bytes" && "$remote_hash" == "$apk_sha  $remote" ]] || {
+    echo "API29_INSTALL_FAIL staged APK bytes/SHA"; exit 1;
+  }
+  echo "API29_INSTALL_STAGED bytes=$remote_bytes sha256=$apk_sha"
+  api29_install_phase package-manager timeout 90s adb shell pm install -r "$remote" | tee real-candidate-api29-install.txt
+  grep -Fxq 'Success' <(tr -d '\r' < real-candidate-api29-install.txt) || exit 1
+  installed="$(timeout 10s adb shell pm path "$PACKAGE" | tr -d '\r')"
+  [[ "$installed" == package:*/base.apk && "$installed" != *$'\n'* ]] || exit 1
+  installed_path="${installed#package:}"
+  installed_bytes="$(timeout 10s adb shell stat -c %s "$installed_path" | tr -d '\r')"
+  installed_hash="$(timeout 30s adb shell sha256sum "$installed_path" | tr -d '\r')"
+  [[ "$installed_bytes" == "$apk_bytes" && "$installed_hash" == "$apk_sha  $installed_path" ]] || {
+    echo "API29_INSTALL_FAIL installed APK bytes/SHA"; exit 1;
+  }
+  echo "API29_INSTALL_VERIFIED bytes=$installed_bytes sha256=$apk_sha"
+  api29_install_phase cleanup timeout 10s adb shell rm -f "$remote"
+else
+  adb install -r "$APK"
+fi
 adb shell pm clear "$PACKAGE" >/dev/null || fail "could not clear private model state"
 adb shell am force-stop "$PACKAGE" || true
 adb logcat -c || fail "could not clear logcat before fresh proof"
