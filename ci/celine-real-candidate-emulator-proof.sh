@@ -9,10 +9,21 @@ EXPECT_MEASURED_V85="${CELINE_EXPECT_MEASURED_V85:-false}"
 MEASURED_V85_SHA="f54ce849fae239e2a4c6343508f5facb18c6a14c5e6ae6a88e05a913a0e57bc2"
 
 collect() {
+  local rc="$1"
   adb logcat -d > real-candidate-logcat.txt 2>/dev/null || true
   adb shell "run-as $PACKAGE cat shared_prefs/yahya_ai.xml" > real-candidate-prefs.xml 2>/dev/null || true
+  # A failed transition/readiness check is not a target-stage screenshot.
+  # Preserve only separately labelled partial diagnostic evidence.
+  if (( rc != 0 )); then
+    if adb exec-out screencap -p > real-candidate-failure.png.tmp && [[ -s real-candidate-failure.png.tmp ]]; then
+      mv real-candidate-failure.png.tmp real-candidate-failure.png
+    else
+      rm -f real-candidate-failure.png.tmp
+    fi
+  fi
 }
-trap collect EXIT
+trap 'rc=$?; collect "$rc" || true; exit "$rc"' EXIT
+: > real-candidate-image-check-rcs.txt
 
 fail() {
   echo "ERROR: $*"
@@ -124,9 +135,11 @@ dump_ui_with_retry /sdcard/celine-real-home.xml real-candidate-home.xml HOME
 
 grep -q 'Celin 3D Ansicht' real-candidate-home.xml || fail "HOME 3D stage missing"
 grep -q 'Mit Celin' real-candidate-home.xml || fail "HOME call entry missing"
-python3 ci/check-real-celine-render.py real-candidate-home.png HOME
+HOME_RENDER_RC=0
+python3 ci/check-real-celine-render.py real-candidate-home.png HOME || HOME_RENDER_RC=$?
 HOME_PRESENCE_RC=0
 python3 ci/check-celine-person-presence.py real-candidate-home.png HOME || HOME_PRESENCE_RC=$?
+printf '%s\n' "HOME_RENDER_RC=$HOME_RENDER_RC" "HOME_PRESENCE_RC=$HOME_PRESENCE_RC" >> real-candidate-image-check-rcs.txt
 
 # v76 must use the packaged production asset, never an injected private file.
 adb logcat -d > real-candidate-logcat-home.txt
@@ -200,9 +213,11 @@ adb exec-out screencap -p > real-candidate-call.png || fail "CALL screenshot fai
 dump_ui_with_retry /sdcard/celine-real-call.xml real-candidate-call.xml CALL
 grep -q 'Live mit Celin' real-candidate-call.xml || fail "CALL overlay missing"
 grep -q 'Celin 3D Ansicht' real-candidate-call.xml || fail "CALL 3D stage missing"
-python3 ci/check-real-celine-render.py real-candidate-call.png CALL
+CALL_RENDER_RC=0
+python3 ci/check-real-celine-render.py real-candidate-call.png CALL || CALL_RENDER_RC=$?
 CALL_PRESENCE_RC=0
 python3 ci/check-celine-person-presence.py real-candidate-call.png CALL || CALL_PRESENCE_RC=$?
+printf '%s\n' "CALL_RENDER_RC=$CALL_RENDER_RC" "CALL_PRESENCE_RC=$CALL_PRESENCE_RC" >> real-candidate-image-check-rcs.txt
 
 # Lifecycle regression: close CALL and prove the same process and a visible real candidate recover.
 # The SurfaceView transition guard keeps the last real CALL frame above the stage while the HOME
@@ -230,12 +245,16 @@ adb exec-out screencap -p > real-candidate-home-return.png || fail "HOME-return 
 dump_ui_with_retry /sdcard/celine-real-return.xml real-candidate-home-return.xml HOME_RETURN
 grep -q 'Mit Celin' real-candidate-home-return.xml || fail "HOME did not recover"
 grep -q 'Celin 3D Ansicht' real-candidate-home-return.xml || fail "HOME-return 3D stage missing"
-python3 ci/check-real-celine-render.py real-candidate-home-return.png HOME_RETURN
+HOME_RETURN_RENDER_RC=0
+python3 ci/check-real-celine-render.py real-candidate-home-return.png HOME_RETURN || HOME_RETURN_RENDER_RC=$?
 HOME_RETURN_PRESENCE_RC=0
 python3 ci/check-celine-person-presence.py real-candidate-home-return.png HOME_RETURN || HOME_RETURN_PRESENCE_RC=$?
-python3 ci/check-home-return-zoom.py real-candidate-home.png real-candidate-home-return.png
-
+printf '%s\n' "HOME_RETURN_RENDER_RC=$HOME_RETURN_RENDER_RC" "HOME_RETURN_PRESENCE_RC=$HOME_RETURN_PRESENCE_RC" >> real-candidate-image-check-rcs.txt
+# Freeze original lifecycle logs before any later image validator can abort.
 adb logcat -d > real-candidate-logcat-final.txt
+RETURN_ZOOM_RC=0
+python3 ci/check-home-return-zoom.py real-candidate-home.png real-candidate-home-return.png || RETURN_ZOOM_RC=$?
+printf '%s\n' "RETURN_ZOOM_RC=$RETURN_ZOOM_RC" >> real-candidate-image-check-rcs.txt
 if grep -Eq 'V80-499|V75-199|V39-158|V39-159|V61-102|V61-199|V76-298|V76-299|V62-298|V62-299|REN-399|FATAL EXCEPTION|SIGABRT' real-candidate-logcat-final.txt; then
   fail "runtime error detected across HOME/CALL lifecycle"
 fi
@@ -259,8 +278,9 @@ done
 grep -q 'target=CALL eased=true snap=false' real-candidate-logcat-final.txt || fail "eased CALL entry marker missing"
 grep -q 'target=HOME eased=true snap=false' real-candidate-logcat-final.txt || fail "eased HOME return marker missing"
 
-if (( HOME_PRESENCE_RC != 0 || CALL_PRESENCE_RC != 0 || HOME_RETURN_PRESENCE_RC != 0 )); then
-  fail "person-presence guard failed after complete HOME/CALL/HOME-return capture (HOME=$HOME_PRESENCE_RC CALL=$CALL_PRESENCE_RC HOME_RETURN=$HOME_RETURN_PRESENCE_RC)"
+if (( HOME_RENDER_RC != 0 || CALL_RENDER_RC != 0 || HOME_RETURN_RENDER_RC != 0 || HOME_PRESENCE_RC != 0 || CALL_PRESENCE_RC != 0 || HOME_RETURN_PRESENCE_RC != 0 || RETURN_ZOOM_RC != 0 )); then
+  cat real-candidate-image-check-rcs.txt
+  fail "one or more original image validators failed after complete HOME/CALL/HOME_RETURN capture"
 fi
 
 if [[ "$EXPECT_MEASURED_V85" == true ]]; then
