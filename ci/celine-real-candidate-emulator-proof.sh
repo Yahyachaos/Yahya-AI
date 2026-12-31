@@ -8,8 +8,13 @@ ACTIVITY="de.yahya.ai/.MainActivity"
 EXPECT_MEASURED_V85="${CELINE_EXPECT_MEASURED_V85:-false}"
 MEASURED_V85_SHA="f54ce849fae239e2a4c6343508f5facb18c6a14c5e6ae6a88e05a913a0e57bc2"
 
+api29_capture_pid=
 collect() {
   local rc="$1"
+  if [[ -n "$api29_capture_pid" ]]; then
+    kill "$api29_capture_pid" 2>/dev/null || true
+    wait "$api29_capture_pid" 2>/dev/null || true
+  fi
   adb logcat -d > real-candidate-logcat.txt 2>/dev/null || true
   adb shell "run-as $PACKAGE cat shared_prefs/yahya_ai.xml" > real-candidate-prefs.xml 2>/dev/null || true
   # A failed transition/readiness check is not a target-stage screenshot.
@@ -36,9 +41,14 @@ wait_for_log() {
   local label="$2"
   for _ in $(seq 1 35); do
     local snapshot
-    if snapshot="$(adb logcat -d)" && grep -Fq "$needle" <<<"$snapshot"; then
-      echo "Ready: $label"
-      return 0
+    if snapshot="$(adb logcat -d)"; then
+      if grep -Fq "$needle" <<<"$snapshot"; then
+        echo "Ready: $label"
+        return 0
+      fi
+    elif [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+      echo "API29_POST_INSTALL ADB logcat failed while waiting for $needle"
+      [[ "$(adb get-state)" == device ]] || fail "API29 device lost while waiting for $needle"
     fi
     sleep 1
   done
@@ -141,6 +151,12 @@ if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; t
   }
   echo "API29_INSTALL_VERIFIED bytes=$installed_bytes sha256=$apk_sha"
   api29_install_phase cleanup timeout 10s adb shell rm -f "$remote"
+  # Installation succeeded in 52994000993; the device disappeared after the
+  # activity start while waiting for CTL-350. Bound individual post-install
+  # commands, keep the full pre-loss stream, never wait on a vanished device
+  # until the outer timeout, and never count this diagnostic as a PASS.
+  ADB_BIN="$(command -v adb)"
+  adb() { timeout --kill-after=2s 20s "$ADB_BIN" "$@"; }
 else
   adb install -r "$APK"
 fi
@@ -151,7 +167,13 @@ PRIVATE_MODEL="$(adb shell "run-as $PACKAGE sh -c 'test -e files/models/celine.g
 [[ "$PRIVATE_MODEL" = "no" ]] || fail "private candidate unexpectedly present before APK-source proof"
 
 adb shell pm grant "$PACKAGE" android.permission.RECORD_AUDIO || true
+if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+  "$ADB_BIN" logcat -v threadtime '*:V' > real-candidate-api29-post-install-logcat.txt 2> real-candidate-api29-post-install-logcat.stderr &
+  api29_capture_pid=$!
+  echo "API29_POST_INSTALL_BEGIN activity-start"
+fi
 adb shell am start -W -n "$ACTIVITY"
+if [[ -n "$api29_capture_pid" ]]; then echo "API29_POST_INSTALL_END activity-start rc=0"; fi
 wait_for_log 'V61-110' 'packaged production rig-scale correction'
 if [[ "$EXPECT_MEASURED_V85" == true ]]; then
   wait_for_log 'V85-101' 'v85 authored lit material path'

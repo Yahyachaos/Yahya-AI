@@ -6,6 +6,8 @@ CANDIDATE="${2:-morph-proof/celine_v76_candidate.glb}"
 PACKAGE="de.yahya.ai"
 ACTIVITY="de.yahya.ai/.MainActivity"
 ZOOM_MARKER="celine-ci-camera-zoom-v70"
+V85_PROOF="${CELINE_EXPECT_MEASURED_V85:-false}"
+if [[ "$V85_PROOF" == true ]]; then source ci/celine-camera-frame-v85-proof.sh; fi
 OUTDIR="morph-proof/v76-multiview"
 mkdir -p "$OUTDIR"
 
@@ -80,6 +82,10 @@ capture_yaw "180" "back" "real-candidate-back.png"
 # then crop only actual runtime pixels. No synthesis/recoloring is allowed.
 install_private_variant "$OUTDIR/celine-yaw-front.glb"
 start_private_view
+if [[ "$V85_PROOF" == true ]]; then
+  v85_camera_request HOME 1.25 1.25 || fail "actual software face camera unavailable"
+  face_camera="$V85_FRAME_STATE"
+else
 adb shell "run-as $PACKAGE sh -c 'printf %s 1.25 > files/$ZOOM_MARKER.tmp && mv files/$ZOOM_MARKER.tmp files/$ZOOM_MARKER'" || fail "could not request face-evidence zoom"
 for _ in $(seq 1 30); do
   if adb logcat -d | grep -F 'V70-141' | grep -F 'requested=1.25' | grep -Fq 'zoom=1.25'; then
@@ -88,9 +94,14 @@ for _ in $(seq 1 30); do
   sleep 1
 done
 adb logcat -d | grep -F 'V70-141' | grep -F 'requested=1.25' | grep -Fq 'zoom=1.25' || fail "face-evidence zoom was not applied"
+fi
 sleep 2
 adb exec-out screencap -p > real-candidate-face-source.png
 python3 ci/check-real-celine-render.py real-candidate-face-source.png V76_FACE_SOURCE
+if [[ "$V85_PROOF" == true ]]; then
+  v85_camera_request HOME observe 1.25 || fail "post-face software camera unavailable"
+  [[ "$V85_FRAME_STATE" == "$face_camera" ]] || fail "face camera changed across image"
+fi
 python3 ci/celine_png_crop_v75.py real-candidate-face-source.png real-candidate-face-close.png --left 0.23 --top 0.05 --right 0.77 --bottom 0.50
 
 # Fail closed: remove the temporary private variant and prove the app returns to the packaged exact
@@ -101,6 +112,10 @@ adb logcat -c || true
 adb shell am start -W -n "$ACTIVITY" >/dev/null || fail "packaged-source restore start failed"
 wait_for_log 'REN-306' 'packaged v76 source restored'
 wait_for_log 'CTL-350' 'packaged v75 candidate visible after restore'
+if [[ "$V85_PROOF" == true ]]; then
+  v85_camera_request HOME observe 1.0 || fail "packaged software HOME camera not restored"
+  [[ "$V85_FRAME_STATE" == *"measured=true"* ]] || fail "measured camera not restored"
+fi
 adb logcat -d > real-candidate-multiview-logcat.txt
 if grep -Eq 'REN-305|REN-399|FATAL EXCEPTION|SIGABRT' real-candidate-multiview-logcat.txt; then
   fail "private source or runtime error remained after evidence restore"

@@ -188,7 +188,7 @@ final class CelineCameraZoomV70 {
             if (!callNow && !wasInCall && Math.abs(zoom - 1.0f) < 0.05f) {
                 zoom = HOME_DEFAULT_ZOOM;
                 zoomField.setFloat(view, zoom);
-                panXField.setFloat(view, REFERENCE_PAN_X);
+                if (!view.hasV85MeasuredModel()) panXField.setFloat(view, REFERENCE_PAN_X);
                 Celine3DDiagnostics.record(activity, "V80-209",
                         "HOME Kamera auf Source-Fidelity-Referenz gesetzt",
                         "zoom=" + zoom + " panX=" + REFERENCE_PAN_X + " panY=" + REFERENCE_PAN_Y
@@ -199,7 +199,7 @@ final class CelineCameraZoomV70 {
                     && (Math.abs(zoom - HOME_DEFAULT_ZOOM) < 0.05f || Math.abs(zoom - 1.0f) < 0.05f)) {
                 zoom = CALL_DEFAULT_ZOOM;
                 zoomField.setFloat(view, zoom);
-                panXField.setFloat(view, REFERENCE_PAN_X);
+                if (!view.hasV85MeasuredModel()) panXField.setFloat(view, REFERENCE_PAN_X);
                 Celine3DDiagnostics.record(activity, "V80-210",
                         "CALL Kamera auf Source-Fidelity-Referenz gesetzt",
                         "zoom=" + zoom + " · referenceBase=0.70 · normalizedZoom=1.0"
@@ -208,7 +208,7 @@ final class CelineCameraZoomV70 {
             } else if (!callNow && wasInCall) {
                 zoom = HOME_DEFAULT_ZOOM;
                 zoomField.setFloat(view, zoom);
-                panXField.setFloat(view, REFERENCE_PAN_X);
+                if (!view.hasV85MeasuredModel()) panXField.setFloat(view, REFERENCE_PAN_X);
                 Celine3DDiagnostics.record(activity, "V80-211",
                         "HOME Source-Fidelity-Referenz nach CALL wiederhergestellt",
                         "zoom=" + HOME_DEFAULT_ZOOM + " · panX=" + REFERENCE_PAN_X
@@ -218,8 +218,13 @@ final class CelineCameraZoomV70 {
 
             enforceV25Projection();
 
-            float focusY = focusY(callNow, zoom);
-            panYField.setFloat(view, focusY);
+            // The measured v85 camera already targets the real S25 standing
+            // rig. The historical -1.10m target compensation jumps above the
+            // ceiling at CALL zoom 1.01 and overwrites actual vertical gestures.
+            if (!view.hasV85MeasuredModel()) {
+                float focusY = focusY(callNow, zoom);
+                panYField.setFloat(view, focusY);
+            }
 
             if (callNow) {
                 if (homeZoomLocked) homeZoomLocked = false;

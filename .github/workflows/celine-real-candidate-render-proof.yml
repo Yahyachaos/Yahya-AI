@@ -241,18 +241,18 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu ${{ matrix.api-level == 29 && 'swiftshader' || 'swangle' }} -noaudio -no-boot-anim -camera-back none -camera-front none -no-metrics
           script: >-
-            timeout 300s bash -lc 'set -euo pipefail;
+            timeout "$(if [ "$ROOM_EXACT_BASELINE" = true ]; then echo 1050s; else echo 300s; fi)" bash -lc 'set -euo pipefail;
             if [[ "$ROOM_EXACT_BASELINE" == true ]]; then test "$(adb shell getprop ro.build.version.sdk | tr -d "\r")" = "$EXPECTED_EMULATOR_API"; fi;
             lifecycle_rc=0;
-            bash ci/celine-real-candidate-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb || lifecycle_rc=$?;
+            timeout --kill-after=5s 300s bash ci/celine-real-candidate-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb || lifecycle_rc=$?;
             if [[ "$ROOM_EXACT_BASELINE" == true ]]; then
             verify_installed() {
             local pkgpath;
             rm -f ci-apk/installed-base.apk "$1" || return 1;
-            pkgpath="$(adb shell pm path de.yahya.ai | tr -d "\r")" || return 1;
+            pkgpath="$(timeout 20s adb shell pm path de.yahya.ai | tr -d "\r")" || return 1;
             [[ "$pkgpath" == package:*/base.apk ]] || return 1;
             test "$(printf "%s\n" "$pkgpath" | wc -l)" -eq 1 || return 1;
-            adb pull "${pkgpath#package:}" ci-apk/installed-base.apk || return 1;
+            timeout 30s adb pull "${pkgpath#package:}" ci-apk/installed-base.apk || return 1;
             sha256sum ci-apk/installed-base.apk > "$1" || return 1;
             echo "fc50e746962831b71eb166e542db27cc4fe0e67a0b3c7e735236b1c578839563  ci-apk/installed-base.apk" | sha256sum -c - || return 1;
             };
@@ -263,10 +263,10 @@ jobs:
             if (( early_rc != 0 )); then exit "$early_rc"; fi;
             zoom_rc=0;
             multiview_rc=NOT_RUN;
-            bash ci/celine-camera-zoom-emulator-proof.sh || zoom_rc=$?;
+            timeout --kill-after=5s 300s bash ci/celine-camera-zoom-emulator-proof.sh || zoom_rc=$?;
             if (( zoom_rc == 0 )); then
             multiview_rc=0;
-            bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb || multiview_rc=$?;
+            timeout --kill-after=5s 300s bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb || multiview_rc=$?;
             fi;
             final_rc=0;
             verify_installed room-baseline-installed-apk.sha256 || final_rc=$?;
@@ -276,8 +276,8 @@ jobs:
             if (( final_rc != 0 )); then exit "$final_rc"; fi;
             else
             if (( lifecycle_rc != 0 )); then exit "$lifecycle_rc"; fi;
-            bash ci/celine-camera-zoom-emulator-proof.sh;
-            bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb;
+            timeout --kill-after=5s 300s bash ci/celine-camera-zoom-emulator-proof.sh;
+            timeout --kill-after=5s 300s bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb;
             fi'
 
       - name: Require captured S25 native baseline evidence (not a visual acceptance decision)
@@ -354,6 +354,12 @@ jobs:
             real-candidate-image-check-rcs.txt
             real-candidate-stage-rcs.txt
             real-candidate-api29-install.txt
+            real-candidate-api29-post-install-logcat.txt
+            real-candidate-api29-post-install-logcat.stderr
+            real-candidate-camera-v85-*.log
+            real-candidate-camera-v85-frames.txt
+            real-candidate-zoom-call-101.png
+            real-candidate-zoom-call-100-restored.png
             real-candidate-failure.png
           if-no-files-found: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == '114af19f8ad3426ce4e1941913e93e9100e12864')) && 'error' || 'ignore' }}
           retention-days: 30

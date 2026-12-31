@@ -126,6 +126,9 @@ public final class Celine3DView extends FrameLayout {
     private volatile int softwareRenderSerial;
     private boolean softwareCallZoomHeld;
     private float softwarePreCallZoom;
+    private CelineCameraProofV85.Request softwareCameraProofRequest;
+    private CelineFrameReadinessV85.Frame softwareCameraProofEpoch;
+    private int softwareCameraGuardRenderables;
     private volatile Engine engine;
     private volatile Renderer renderer;
     private volatile Scene scene;
@@ -228,12 +231,14 @@ public final class Celine3DView extends FrameLayout {
             if (softwareWindowFocused && softwareSurfaceValid && swapChain != null) {
                 long frameNanos = System.nanoTime();
                 updateLivePose(frameNanos);
-                updateCameraPresence(frameNanos);
                 CelineFrameReadinessV85.Frame ready = readyFrameCandidate();
+                prepareSoftwareCameraProof(ready);
+                String cameraProof = updateCameraPresence(frameNanos);
                 if (renderer.beginFrame(swapChain, frameNanos)) {
                     renderer.render(filamentView);
                     renderer.endFrame();
                     publishCompletedFrame(ready);
+                    publishSoftwareCameraProof(ready, cameraProof);
                     if (!firstFrameLogged) {
                         firstFrameLogged = true;
                         Celine3DDiagnostics.record(appContext, "REN-331",
@@ -513,6 +518,21 @@ public final class Celine3DView extends FrameLayout {
                 "entities=" + asset.getEntities().length + " renderables=" + renderableCount);
 
         resourceLoader.loadResources(asset);
+        if (SOFTWARE_EMULATOR) {
+            // Same actual avatar-only culling guard as hardware V70; no room
+            // renderable or model/material byte is changed.
+            RenderableManager manager = engine.getRenderableManager();
+            for (int entity : asset.getEntities()) {
+                if (!manager.hasComponent(entity)) continue;
+                int instance = manager.getInstance(entity);
+                if (instance == 0) continue;
+                manager.setCulling(instance, false);
+                softwareCameraGuardRenderables++;
+            }
+            if (softwareCameraGuardRenderables <= 0) {
+                throw new IllegalStateException("Software camera guard has no avatar renderables");
+            }
+        }
         Celine3DDiagnostics.record(appContext, "REN-312", "GLB Ressourcen geladen", "loadResources OK");
         if (v85MeasuredModel) {
             Celine3DDiagnostics.record(appContext, "V85-101", "Gemessene GLB-Quellmaterialien erhalten",
@@ -601,7 +621,60 @@ public final class Celine3DView extends FrameLayout {
         }
     }
 
-    private void updateCameraPresence(long frameTimeNanos) {
+    // The test request is consumed only by the actual software Filament owner,
+    // with an initialized current generation. Its acknowledgement is emitted
+    // only after that generation's render/endFrame returns; screenshots remain
+    // independently required, not inferred from the acknowledgement.
+    private void prepareSoftwareCameraProof(CelineFrameReadinessV85.Frame ready) {
+        if (!SOFTWARE_EMULATOR || !isFilamentOwnerThread()
+                || (appContext.getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) return;
+        if (softwareCameraProofEpoch != null && !frameEpochCurrent(softwareCameraProofEpoch)) {
+            softwareCameraProofEpoch = null;
+            softwareCameraProofRequest = null;
+        }
+        if (ready == null || !frameEpochCurrent(ready) || softwareCameraProofRequest != null) return;
+        try {
+            CelineCameraProofV85.Request request = CelineCameraProofV85.claim(appContext.getFilesDir());
+            if (request == null) return;
+            if (request.call != softwareCallStage || !Float.isFinite(cameraZoom)) {
+                throw new IllegalStateException("camera request stage or zoom invalid");
+            }
+            cameraZoom = request.apply(cameraZoom, CAMERA_ZOOM_MIN, CAMERA_ZOOM_MAX);
+            softwareCameraProofRequest = request;
+            softwareCameraProofEpoch = ready;
+        } catch (Exception error) {
+            android.util.Log.e("CelineCameraProof", "V85-CAMERA-ERROR request rejected", error);
+        }
+    }
+
+    private String cameraProofDetails(boolean callStage, boolean measured, float rawZoom,
+            float normalizedZoom, double focal, double eyeX, double eyeY, double eyeZ,
+            double targetX, double targetY, double targetZ, double panX, double panY,
+            int width, int height, boolean orbit) {
+        CelineCameraProofV85.Request request = softwareCameraProofRequest;
+        if (request == null || request.call != callStage || softwareCameraProofEpoch == null) return null;
+        return "V85-CAMERA-FRAME nonce=" + request.nonce + " stage=" + (callStage ? "CALL" : "HOME")
+                + " requested=" + request.requested + " applied=" + rawZoom
+                + " normalized=" + normalizedZoom + " focal=" + focal
+                + " eye=" + eyeX + "," + eyeY + "," + eyeZ
+                + " target=" + targetX + "," + targetY + "," + targetZ
+                + " pan=" + panX + "," + panY + " viewport=" + width + "," + height
+                + " surface=" + softwareCameraProofEpoch.surface + " render=" + softwareCameraProofEpoch.render
+                + " view=" + Integer.toUnsignedString(System.identityHashCode(this))
+                + " culling=" + softwareCameraGuardRenderables + " measured=" + measured + " orbit=" + orbit;
+    }
+
+    private void publishSoftwareCameraProof(CelineFrameReadinessV85.Frame ready, String detail) {
+        if (detail == null || ready == null || softwareCameraProofEpoch == null
+                || !frameEpochCurrent(ready) || !frameEpochCurrent(softwareCameraProofEpoch)
+                || softwareCameraProofRequest == null
+                || softwareCameraProofRequest.call != softwareCallStage) return;
+        android.util.Log.i("CelineCameraProof", detail);
+        softwareCameraProofRequest = null;
+        softwareCameraProofEpoch = null;
+    }
+
+    private String updateCameraPresence(long frameTimeNanos) {
         int width = Math.max(1, SOFTWARE_EMULATOR ? softwareWidth : getWidth());
         int height = Math.max(1, SOFTWARE_EMULATOR ? softwareHeight : getHeight());
         boolean callStage = SOFTWARE_EMULATOR ? softwareCallStage
@@ -620,7 +693,8 @@ public final class Celine3DView extends FrameLayout {
         double refTargetZ = measured ? CelineMeasuredPresentationV85.ROOT_Z : REFERENCE_TARGET_Z;
         camera.setLensProjection(focal, aspect, 0.05, 1000.0);
         float baseZoom = callStage ? CALL_REFERENCE_BASE_ZOOM : 1.0f;
-        float normalizedZoom = Math.max(0.10f, cameraZoom / baseZoom);
+        float rawZoom = cameraZoom;
+        float normalizedZoom = Math.max(0.10f, rawZoom / baseZoom);
         double inverseZoom = 1.0 / normalizedZoom;
         double panX = S25_PRESENTATION_XZ_SIGN * cameraPanX * 0.28;
         double panY = cameraPanY * 0.28;
@@ -637,7 +711,8 @@ public final class Celine3DView extends FrameLayout {
             double eyeY = targetY + (refEyeY - refTargetY) * inverseZoom;
             double eyeZ = targetZ + Math.cos(yawRad) * radius;
             camera.lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, 0.0, 1.0, 0.0);
-            return;
+            return cameraProofDetails(callStage, measured, rawZoom, normalizedZoom, focal,
+                    eyeX, eyeY, eyeZ, targetX, targetY, targetZ, panX, panY, width, height, true);
         }
 
         double targetX = refTargetX + panX;
@@ -647,6 +722,8 @@ public final class Celine3DView extends FrameLayout {
         double eyeY = targetY + (refEyeY - refTargetY) * inverseZoom;
         double eyeZ = targetZ + (refEyeZ - refTargetZ) * inverseZoom;
         camera.lookAt(eyeX, eyeY, eyeZ, targetX, targetY, targetZ, 0.0, 1.0, 0.0);
+        return cameraProofDetails(callStage, measured, rawZoom, normalizedZoom, focal,
+                eyeX, eyeY, eyeZ, targetX, targetY, targetZ, panX, panY, width, height, false);
     }
 
     void v79SetDiagnosticCameraOrbit(float yawDeg) {
