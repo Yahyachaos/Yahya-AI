@@ -433,6 +433,13 @@ public final class Celine3DView extends FrameLayout {
         renderer = engine.createRenderer();
         scene = engine.createScene();
         filamentView = engine.createView();
+        if (SOFTWARE_EMULATOR) {
+            // V49 used to mutate this native View from UI while the worker was importing assets.
+            // Apply the same existing emulator-only FXAA bypass on the adopted Engine owner.
+            filamentView.setPostProcessingEnabled(false);
+            Celine3DDiagnostics.record(appContext, "V49-080", "Emulator-Renderguard aktiv",
+                    "postProcessing=OFF · owner=FilamentWorker · productionDevice=unchanged");
+        }
         transformManager = engine.getTransformManager();
         Celine3DDiagnostics.record(appContext, "REN-303", "Renderer/Scene/View erstellt", "OK");
 

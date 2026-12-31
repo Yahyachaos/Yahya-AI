@@ -19,6 +19,8 @@ final class CelineEmulatorRenderGuardV49 {
 
     static void apply(android.view.View decor) {
         if (!isEmulator() || decor == null) return;
+        // ranchu/goldfish initialize the guard on their serialized Filament owner.
+        if (Celine3DView.usesSoftwareRenderThread()) return;
         Celine3DView threeD = find3D(decor);
         if (threeD == null) return;
         synchronized (APPLIED) {
