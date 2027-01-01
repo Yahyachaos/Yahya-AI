@@ -1,157 +1,148 @@
 #!/usr/bin/env python3
+"""Measure the actual detected face; brown room pixels are not face evidence."""
+import argparse
 import hashlib
+import re
 import struct
-import sys
 import zlib
 from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import cv2
+import numpy as np
 
 
-def decode(path):
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def read_png(path):
     raw = Path(path).read_bytes()
-    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise SystemExit(f"{path}: not a PNG")
-    pos = 8
-    width = height = color_type = None
-    idat = bytearray()
-    while pos + 8 <= len(raw):
-        length = struct.unpack(">I", raw[pos:pos + 4])[0]
-        kind = raw[pos + 4:pos + 8]
-        data = raw[pos + 8:pos + 8 + length]
-        pos += 12 + length
-        if kind == b"IHDR":
-            width, height, depth, color_type, _comp, _filter, interlace = struct.unpack(
-                ">IIBBBBB", data
-            )
-            if depth != 8 or interlace != 0:
-                raise SystemExit(f"{path}: unsupported PNG")
-        elif kind == b"IDAT":
-            idat.extend(data)
-        elif kind == b"IEND":
+    require(raw.startswith(b'\x89PNG\r\n\x1a\n'), 'not PNG')
+    pos, ended, first = 8, False, True
+    while pos < len(raw):
+        require(pos + 12 <= len(raw), 'truncated PNG chunk')
+        n, kind = struct.unpack_from('>I4s', raw, pos)
+        end = pos + 12 + n
+        require(end <= len(raw), 'truncated PNG payload')
+        require(zlib.crc32(raw[pos+4:end-4]) == struct.unpack_from('>I', raw, end-4)[0], 'PNG CRC mismatch')
+        require(not first or kind == b'IHDR', 'missing first IHDR')
+        first = False
+        pos = end
+        if kind == b'IEND':
+            require(n == 0 and pos == len(raw), 'invalid PNG end')
+            ended = True
             break
-    channels = {2: 3, 6: 4}.get(color_type)
-    if not width or not height or not channels:
-        raise SystemExit(f"{path}: missing PNG metadata")
-
-    packed = zlib.decompress(bytes(idat))
-    stride = width * channels
-    rows = []
-    offset = 0
-    previous = bytearray(stride)
-
-    def paeth(a, b, c):
-        value = a + b - c
-        pa, pb, pc = abs(value - a), abs(value - b), abs(value - c)
-        if pa <= pb and pa <= pc:
-            return a
-        if pb <= pc:
-            return b
-        return c
-
-    for _ in range(height):
-        mode = packed[offset]
-        offset += 1
-        scan = bytearray(packed[offset:offset + stride])
-        offset += stride
-        reconstructed = bytearray(stride)
-        for index in range(stride):
-            left = reconstructed[index - channels] if index >= channels else 0
-            up = previous[index]
-            upper_left = previous[index - channels] if index >= channels else 0
-            if mode == 0:
-                value = scan[index]
-            elif mode == 1:
-                value = (scan[index] + left) & 255
-            elif mode == 2:
-                value = (scan[index] + up) & 255
-            elif mode == 3:
-                value = (scan[index] + ((left + up) // 2)) & 255
-            elif mode == 4:
-                value = (scan[index] + paeth(left, up, upper_left)) & 255
-            else:
-                raise SystemExit(f"{path}: unsupported PNG filter {mode}")
-            reconstructed[index] = value
-        rows.append(reconstructed)
-        previous = reconstructed
-    return raw, width, height, channels, rows
+    require(ended, 'missing IEND')
+    image = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_UNCHANGED)
+    require(image is not None and image.dtype == np.uint8 and image.ndim == 3 and image.shape[2] in (3, 4), 'invalid RGB(A) PNG')
+    if image.shape[2] == 4:
+        require(np.all(image[:, :, 3] == 255), 'non-opaque screenshot')
+    return raw, np.ascontiguousarray(image[:, :, :3])
 
 
-def is_face_skin(red, green, blue):
-    return red > 135 and 45 < green < 130 and blue < 90 and red - green > 32
+def parse_state(line):
+    items = line.split()
+    pairs = [p.split('=', 1) for p in items]
+    require(all(len(p) == 2 for p in pairs), 'invalid camera state')
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), 'duplicate camera state field')
+    require(re.fullmatch(r'[1-9][0-9]*', fields.get('pid', '')) is not None, 'invalid camera PID')
+    require(re.fullmatch(r'[a-f0-9]{32}', fields.get('nonce', '')) is not None, 'invalid camera nonce')
+    require(fields.get('stage') == 'CALL' and fields.get('measured') == 'true', 'not measured CALL')
+    for key in ('render', 'surface', 'view'):
+        require(re.fullmatch(r'[1-9][0-9]*', fields.get(key, '')) is not None, 'invalid camera generation ' + key)
+    return fields
 
 
-def framing(path):
-    raw, width, height, channels, rows = decode(path)
-    x0, x1 = int(width * 0.20), int(width * 0.80)
-    y0, y1 = int(height * 0.12), int(height * 0.75)
-    skin = []
-    peak_row = 0
-    for y in range(y0, y1):
-        row = rows[y]
-        row_count = 0
-        for x in range(x0, x1):
-            index = x * channels
-            if is_face_skin(row[index], row[index + 1], row[index + 2]):
-                skin.append((x, y))
-                row_count += 1
-        peak_row = max(peak_row, row_count)
-    if len(skin) < 500:
-        raise SystemExit(f"{path}: production Celine face/skin presence is too weak: {len(skin)}")
-    xs = sorted(x for x, _ in skin)
-    ys = sorted(y for _, y in skin)
-    trim = max(1, len(skin) // 100)
-    left, right = xs[trim], xs[-trim - 1]
-    top, bottom = ys[trim], ys[-trim - 1]
-    center_x = sum(xs) / len(xs)
-    center_y = sum(ys) / len(ys)
-    return {
-        "path": path,
-        "size": (width, height),
-        "sha256": hashlib.sha256(raw).hexdigest(),
-        "skin": len(skin),
-        "peak_row": peak_row,
-        "bounds": (left, top, right, bottom),
-        "center": (center_x, center_y),
-    }
+def stage_evidence(path, digest, width, height, zoom):
+    lines = Path(str(path) + '.stage').read_text().splitlines()
+    require(len(lines) == 4 and lines[0] == digest, 'missing/mismatched image SHA')
+    a, b = map(parse_state, lines[2:])
+    require(a['nonce'] != b['nonce'] and float(a['requested']) == zoom and b['requested'] == 'observe', 'wrong camera request sequence')
+    require(float(a['applied']) == zoom and float(b['applied']) == zoom, 'wrong applied zoom')
+    require({k:v for k,v in a.items() if k not in ('nonce','requested')} == {k:v for k,v in b.items() if k not in ('nonce','requested')}, 'camera changed around screenshot')
+    xml = Path(str(path) + '.xml').read_bytes()
+    require(hashlib.sha256(xml).hexdigest() == lines[1], 'mismatched UI XML SHA')
+    nodes = [n for n in ET.fromstring(xml).iter('node') if n.get('package') == 'de.yahya.ai' and n.get('content-desc') == 'Celin 3D Ansicht']
+    require(len(nodes) == 1, 'ambiguous/missing avatar surface')
+    match = re.fullmatch(r'\[(\d+),(\d+)\]\[(\d+),(\d+)\]', nodes[0].get('bounds',''))
+    require(match is not None, 'invalid avatar bounds')
+    l,t,r,bottom = map(int, match.groups())
+    require(0 <= l < r <= width and 0 <= t < bottom <= height, 'avatar viewport outside screen')
+    require(a['viewport'] == f'{r-l},{bottom-t}', 'camera/UI viewport mismatch')
+    return (l,t,r,bottom), (a['pid'],a['view'],a['surface'],a['render']), (a['nonce'],b['nonce'])
 
 
-if len(sys.argv) != 4:
-    raise SystemExit("usage: check-camera-zoom-range.py CALL_NORMAL.png CALL_HEAD.png CALL_FACE.png")
+def detector(name):
+    model = cv2.CascadeClassifier(cv2.data.haarcascades + name)
+    require(not model.empty(), 'face detector unavailable: ' + name)
+    return model
 
-normal, head, face = [framing(path) for path in sys.argv[1:]]
-if not (normal["size"] == head["size"] == face["size"]):
-    raise SystemExit(f"zoom image size mismatch: {normal['size']}, {head['size']}, {face['size']}")
-if len({normal["sha256"], head["sha256"], face["sha256"]}) != 3:
-    raise SystemExit("camera framing checkpoints are stale-identical")
 
-head_ratio = head["peak_row"] / float(normal["peak_row"])
-face_ratio = face["peak_row"] / float(head["peak_row"])
-skin_ratio = face["skin"] / float(normal["skin"])
-width, height = face["size"]
-face_left, face_top, face_right, face_bottom = face["bounds"]
-face_center_x, face_center_y = face["center"]
+def framing(path, zoom=None):
+    raw, image = read_png(path)
+    h,w = image.shape[:2]
+    digest = hashlib.sha256(raw).hexdigest()
+    stage, generation, nonces = stage_evidence(path,digest,w,h,zoom) if zoom is not None else ((0,0,w,h),None,())
+    l,t,r,b = stage
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    face_model = detector('haarcascade_frontalface_default.xml')
+    eyes_model = detector('haarcascade_eye.xml')
+    faces = []
+    # Detect on the entire uncropped screenshot; independently confirm two distinct eyes.
+    for x,y,fw,fh in face_model.detectMultiScale(gray,1.05,3,minSize=(25,25)):
+        if not (l <= x+fw/2 < r and t <= y+fh/2 < b):
+            continue
+        eyes = eyes_model.detectMultiScale(gray[y:y+fh,x:x+fw],1.1,5)
+        centers = [(ex+ew/2,ey+eh/2) for ex,ey,ew,eh in eyes if ey+eh/2 < fh*.65]
+        if any(.18*fw <= abs(ax-bx) <= .8*fw and abs(ay-by) <= .22*fh for i,(ax,ay) in enumerate(centers) for bx,by in centers[i+1:]):
+            faces.append((int(x),int(y),int(fw),int(fh)))
+    require(len(faces)==1, f'{path}: absent/ambiguous detected face ({len(faces)})')
+    x,y,fw,fh = faces[0]
+    blue,green,red = image.transpose(2,0,1).astype(np.int16)
+    mask = ((red>135)&(green>45)&(green<130)&(blue<90)&(red-green>32)).astype(np.uint8)
+    # The largest skin component overlapping the identified face must remain in the full
+    # viewport; do not trim it before clipping checks. Never measure the ceiling or hands.
+    _,labels,stats,_ = cv2.connectedComponentsWithStats(mask,connectivity=8)
+    roi = labels[y:y+fh,x:x+fw]
+    ids,counts = np.unique(roi[roi>0],return_counts=True)
+    require(len(ids)>0, f'{path}: no detected face skin')
+    i = int(ids[np.argmax(counts)])
+    face = roi == i
+    ys,xs = np.nonzero(face)
+    require(len(xs)>=500, f'{path}: production Celine face/skin presence too weak: {len(xs)}')
+    sx,sy,sw,sh,_ = map(int,stats[i])
+    bounds = (min(x,sx),min(y,sy),max(x+fw-1,sx+sw-1),max(y+fh-1,sy+sh-1))
+    require(l < bounds[0] and t < bounds[1] and bounds[2] < r-1 and bounds[3] < b-1, f'{path}: face clipped by actual viewport: {bounds}')
+    require(bounds[0]>int(w*.08) and bounds[2]<int(w*.92) and bounds[1]>int(h*.08) and bounds[3]<int(h*.74), f'{path}: face clipped/escaped safe CALL viewport: {bounds}')
+    return dict(size=(w,h),sha256=digest,pixels=hashlib.sha256(image.tobytes()).hexdigest(),skin=len(xs),peak_row=int(face.sum(axis=1).max()),bounds=bounds,center=(float(xs.mean()+x),float(ys.mean()+y)),generation=generation,nonces=nonces)
 
-print(
-    "V80 production CALL camera framing: "
-    f"peakRow={normal['peak_row']}->{head['peak_row']}->{face['peak_row']} "
-    f"ratios={head_ratio:.3f}/{face_ratio:.3f} skin={normal['skin']}->{head['skin']}->{face['skin']} "
-    f"skinRatio={skin_ratio:.3f} bounds={normal['bounds']}/{head['bounds']}/{face['bounds']} "
-    f"faceCenter=({face_center_x:.1f},{face_center_y:.1f}) "
-    "manualVisualAcceptanceRequired=true"
-)
 
-if head_ratio < 1.08:
-    raise SystemExit(f"head-and-shoulders checkpoint is not closer than normal CALL: {head_ratio:.3f}")
-if face_ratio < 1.08:
-    raise SystemExit(f"face-close checkpoint is not materially closer: peak={face_ratio:.3f}")
-# Total skin count is not monotonic once a legitimate close-up intentionally removes hands/lower
-# body from the viewport. Keep a loss guard, but use peak face-row width for proximity.
-if skin_ratio < 0.75:
-    raise SystemExit(f"face-close lost too much person/face evidence: skin={skin_ratio:.3f}")
-if face_left <= int(width * 0.08) or face_right >= int(width * 0.92):
-    raise SystemExit(f"face-close is horizontally clipped: bounds={face['bounds']}")
-if face_top <= int(height * 0.08) or face_bottom >= int(height * 0.74):
-    raise SystemExit(f"face-close escaped the safe CALL viewport: bounds={face['bounds']}")
-if not (width * 0.30 <= face_center_x <= width * 0.70):
-    raise SystemExit(f"face-close drifted away from horizontal center: x={face_center_x:.1f}")
-if not (height * 0.18 <= face_center_y <= height * 0.62):
-    raise SystemExit(f"face-close drifted away from conversational vertical center: y={face_center_y:.1f}")
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument('--v85-stage-evidence',action='store_true')
+    parser.add_argument('images',nargs=3)
+    args=parser.parse_args()
+    normal,head,face = [framing(p,z if args.v85_stage_evidence else None) for p,z in zip(args.images,(1.2,1.35,1.5))]
+    frames=(normal,head,face)
+    require(len({v['size'] for v in frames})==1,'zoom image size mismatch')
+    require(len({v['sha256'] for v in frames})==3 and len({v['pixels'] for v in frames})==3,'camera framing checkpoints stale-identical')
+    if args.v85_stage_evidence:
+        require(len({v['generation'] for v in frames})==1 and len({n for v in frames for n in v['nonces']})==6,'stale/different camera generation')
+    hr=head['peak_row']/normal['peak_row']; fr=face['peak_row']/head['peak_row']; sr=face['skin']/normal['skin']
+    w,h=face['size']; cx,cy=face['center']
+    print(f"V80 production CALL camera framing: peakRow={normal['peak_row']}->{head['peak_row']}->{face['peak_row']} ratios={hr:.3f}/{fr:.3f} skin={normal['skin']}->{head['skin']}->{face['skin']} skinRatio={sr:.3f} bounds={normal['bounds']}/{head['bounds']}/{face['bounds']} faceCenter=({cx:.1f},{cy:.1f}) manualVisualAcceptanceRequired=true")
+    require(hr>=1.08,'head-and-shoulders checkpoint is not closer than normal CALL')
+    require(fr>=1.08,'face-close checkpoint is not materially closer')
+    require(sr>=.75,'face-close lost too much person/face evidence')
+    require(w*.30<=cx<=w*.70,'face-close drifted away from horizontal center')
+    require(h*.18<=cy<=h*.62,'face-close drifted away from conversational vertical center')
+
+
+if __name__=='__main__':
+    try:
+        main()
+    except (ValueError,OSError,ET.ParseError,KeyError,cv2.error) as error:
+        raise SystemExit(f'ZOOM ERROR: {error}')

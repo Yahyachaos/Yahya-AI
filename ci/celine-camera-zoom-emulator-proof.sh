@@ -64,13 +64,31 @@ capture_zoom() {
   local value="$1"
   local name="$2"
   set_zoom "$value"
-  local before="${V85_FRAME_STATE:-}"
+  local before="${V85_FRAME_STATE:-}" before_line="" remote="" stage_capture=false
+  if [[ "$V85_PROOF" == true && "$name" =~ ^real-candidate-zoom-call-(normal|head|face)\.png$ ]]; then
+    stage_capture=true
+    before_line="$(tail -n1 real-candidate-camera-v85-frames.txt)" || fail "missing pre-capture camera state"
+    remote="/sdcard/celine-zoom-$(python3 -c 'import uuid; print(uuid.uuid4().hex)').xml"
+    rm -f "$name.xml" "$name.stage"
+    timeout 15s adb shell uiautomator dump "$remote" >/dev/null || fail "fresh CALL viewport dump failed"
+    timeout 12s adb pull "$remote" "$name.xml" >/dev/null || fail "fresh CALL viewport pull failed"
+    timeout 12s adb shell rm -f "$remote" || fail "CALL viewport cleanup failed"
+    test -s "$name.xml" || fail "missing CALL viewport evidence"
+  fi
+  rm -f "$name"
   adb exec-out screencap -p > "$name"
   python3 ci/check-real-celine-render.py "$name" "CALL_ZOOM_$value"
   python3 ci/check-celine-person-presence.py "$name" "CALL_ZOOM_$value"
   if [[ "$V85_PROOF" == true ]]; then
     v85_zoom_request CALL observe "$value" || fail "post-image software camera observation failed"
     [[ "$V85_FRAME_STATE" == "$before" ]] || fail "camera epoch/pose changed across image"
+    if [[ "$stage_capture" == true ]]; then
+      local after_line image_sha xml_sha
+      after_line="$(tail -n1 real-candidate-camera-v85-frames.txt)" || fail "missing post-capture camera state"
+      image_sha="$(sha256sum "$name" | cut -d " " -f1)" || fail "image SHA failed"
+      xml_sha="$(sha256sum "$name.xml" | cut -d " " -f1)" || fail "UI SHA failed"
+      printf '%s\n' "$image_sha" "$xml_sha" "$before_line" "$after_line" > "$name.stage"
+    fi
   fi
 }
 
@@ -110,7 +128,9 @@ fi
 capture_zoom "1.2" real-candidate-zoom-call-normal.png
 capture_zoom "1.35" real-candidate-zoom-call-head.png
 capture_zoom "1.5" real-candidate-zoom-call-face.png
-python3 ci/check-camera-zoom-range.py \
+zoom_face_args=()
+if [[ "$V85_PROOF" == true ]]; then zoom_face_args+=(--v85-stage-evidence); fi
+python3 ci/check-camera-zoom-range.py "${zoom_face_args[@]}" \
   real-candidate-zoom-call-normal.png \
   real-candidate-zoom-call-head.png \
   real-candidate-zoom-call-face.png
