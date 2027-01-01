@@ -61,14 +61,14 @@ final class CelineSurfaceTransitionGuardV80 {
         Bitmap coverSourceFrame;
         ImageView cover;
         boolean snapshotInFlight;
-        boolean installed;
+        volatile boolean installed;
         boolean surfaceHeldInvisible;
         int lastLeft;
         int lastTop;
         int lastWidth;
         int lastHeight;
         long transitionStartedAt;
-        long transitionGeneration;
+        volatile long transitionGeneration;
 
         boolean generationCurrent(long generation) {
             return installed && transitionGeneration == generation;
@@ -123,8 +123,8 @@ final class CelineSurfaceTransitionGuardV80 {
         }
 
         void captureSurfaceFrame() {
-            if (snapshotInFlight || cover != null || surfaceHeldInvisible
-                    || !surface.isAttachedToWindow()) return;
+            if (!view.hasInitialVisibilityConfirmation() || snapshotInFlight || cover != null
+                    || surfaceHeldInvisible || !surface.isAttachedToWindow()) return;
             int width = surface.getWidth();
             int height = surface.getHeight();
             if (width <= 1 || height <= 1) return;
@@ -141,7 +141,9 @@ final class CelineSurfaceTransitionGuardV80 {
             if (frame == null) { bitmap.recycle(); return; }
             snapshotInFlight = true;
             try {
-                PixelCopy.request(surface, bitmap, result -> {
+                if (!view.requestCurrentSurfaceCopy(frame, bitmap, main, "periodic",
+                        SystemClock.elapsedRealtime(), Long.MAX_VALUE,
+                        () -> generationCurrent(generation), result -> {
                     snapshotInFlight = false;
                     if (!frameCurrent(generation, frame, call) || cover != null || surfaceHeldInvisible
                             || result != PixelCopy.SUCCESS || bitmap.isRecycled()
@@ -150,7 +152,10 @@ final class CelineSurfaceTransitionGuardV80 {
                         return;
                     }
                     storeFrame(bitmap);
-                }, main);
+                })) {
+                    snapshotInFlight = false;
+                    bitmap.recycle();
+                }
             } catch (Throwable error) {
                 snapshotInFlight = false;
                 bitmap.recycle();
@@ -350,7 +355,9 @@ final class CelineSurfaceTransitionGuardV80 {
             }
             snapshotInFlight = true;
             try {
-                PixelCopy.request(surface, bitmap, result -> {
+                if (!view.requestCurrentSurfaceCopy(frame, bitmap, main, "transition-target",
+                        SystemClock.elapsedRealtime(), Long.MAX_VALUE,
+                        () -> generationCurrent(generation), result -> {
                     snapshotInFlight = false;
                     if (!generationCurrent(generation) || cover != expectedCover || cover == null) {
                         bitmap.recycle();
@@ -372,7 +379,11 @@ final class CelineSurfaceTransitionGuardV80 {
                         removeCover(true);
                         waitForCoverFreeDirectFrame(POST_REMOVAL_UI_FRAMES, 0);
                     }).start();
-                }, main);
+                })) {
+                    snapshotInFlight = false;
+                    bitmap.recycle();
+                    postGuarded(() -> waitForReady(width, height, 0, attempts + 1), 140L);
+                }
             } catch (Throwable error) {
                 snapshotInFlight = false;
                 bitmap.recycle();
@@ -418,7 +429,9 @@ final class CelineSurfaceTransitionGuardV80 {
             }
             snapshotInFlight = true;
             try {
-                PixelCopy.request(surface, bitmap, result -> {
+                if (!view.requestCurrentSurfaceCopy(frame, bitmap, main, "post-removal",
+                        SystemClock.elapsedRealtime(), Long.MAX_VALUE,
+                        () -> generationCurrent(generation), result -> {
                     snapshotInFlight = false;
                     if (!generationCurrent(generation)) { bitmap.recycle(); return; }
                     if (!frameCurrent(generation, frame, call) || !v45CoverAbsent()
@@ -443,7 +456,11 @@ final class CelineSurfaceTransitionGuardV80 {
                                     + " surfaceGeneration=" + frame.surface
                                     + " renderGeneration=" + frame.render
                                     + " composedDisplayVerified=false");
-                }, main);
+                })) {
+                    snapshotInFlight = false;
+                    bitmap.recycle();
+                    retryCoverFreeDirectFrame(0, attempts);
+                }
             } catch (Throwable error) {
                 snapshotInFlight = false;
                 bitmap.recycle();
