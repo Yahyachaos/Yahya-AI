@@ -13,6 +13,7 @@ import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.PixelCopy;
 import android.view.ScaleGestureDetector;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.widget.FrameLayout;
@@ -43,6 +44,7 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /** v60 direct Filament renderer with bounded camera search controls and production-model diagnostics. */
 public final class Celine3DView extends FrameLayout {
@@ -1129,6 +1131,7 @@ public final class Celine3DView extends FrameLayout {
                 new CelineFrameReadinessV85.Probe(SystemClock.elapsedRealtime());
         int attachedRender = -1;
         boolean inFlight;
+        volatile boolean cancelled;
 
         VisibilityProbe(Handler handler, VisibilityCallback callback) {
             this.handler = handler;
@@ -1142,6 +1145,7 @@ public final class Celine3DView extends FrameLayout {
 
         private void finish(boolean visible, String reason) {
             if (!state.finish()) return;
+            cancelled = true;
             if (SOFTWARE_EMULATOR && visible) softwareVisibleFrame = state.frame;
             handler.removeCallbacks(this);
             try {
@@ -1200,8 +1204,7 @@ public final class Celine3DView extends FrameLayout {
             }
             inFlight = true;
             final long requestStarted = SystemClock.elapsedRealtime();
-            try {
-                PixelCopy.request(surfaceView, sample, result -> {
+            PixelCopy.OnPixelCopyFinishedListener copied = result -> {
                     inFlight = false;
                     boolean visible = false;
                     String detail = "pixelCopy=" + result;
@@ -1231,14 +1234,96 @@ public final class Celine3DView extends FrameLayout {
                                 detail + " remaining=" + state.remaining);
                         if (state.remaining <= 0) finish(false, detail);
                     }
-                }, handler);
-            } catch (Throwable error) {
-                inFlight = false;
-                sample.recycle();
-                Celine3DDiagnostics.error(appContext, "VIS-497", "PixelCopy Exception", error);
-                if (state.remaining <= 0) finish(false, "pixel request attempts exhausted");
+            };
+            // API 29 AOSP performs copySurfaceInto synchronously before posting
+            // the callback. A callback Handler alone does not offload this wait.
+            // Keep the existing API35 and physical-device path unchanged.
+            if (SOFTWARE_EMULATOR && Build.VERSION.SDK_INT == 29) {
+                requestApi29(sample, copied, requestStarted);
                 return;
             }
+            try {
+                PixelCopy.request(surfaceView, sample, copied, handler);
+            } catch (Throwable error) {
+                requestFailed(sample, error, null);
+                return;
+            }
+            logRequestReturned(requestStarted);
+        }
+
+        private void requestFailed(Bitmap sample, Throwable error, String terminalReason) {
+            inFlight = false;
+            sample.recycle();
+            if (error != null) {
+                Celine3DDiagnostics.error(appContext, "VIS-497", "PixelCopy Exception", error);
+            }
+            if (terminalReason != null) finish(false, terminalReason);
+            else if (state.remaining <= 0) finish(false, "pixel request attempts exhausted");
+        }
+
+        // Worker failure occurs either before native admission or after the
+        // synchronous API29 request has returned by throwing. Only the UI owns
+        // probe state; the bitmap is never recycled while the native copy runs.
+        private void postApi29Failure(Bitmap sample, AtomicBoolean claimed,
+                                      Throwable error, String terminalReason) {
+            boolean posted = false;
+            try {
+                posted = handler.post(() -> {
+                    if (claimed.compareAndSet(false, true)) {
+                        requestFailed(sample, error, terminalReason);
+                    }
+                });
+            } finally {
+                if (!posted && claimed.compareAndSet(false, true)) sample.recycle();
+            }
+        }
+
+        private void requestApi29(Bitmap sample, PixelCopy.OnPixelCopyFinishedListener copied,
+                                  long requestStarted) {
+            final Surface source;
+            try {
+                // Capture the UI-owned holder's Surface on the UI; the copy
+                // worker never accesses the View hierarchy or Filament JNI.
+                source = surfaceView.getHolder().getSurface();
+            } catch (Throwable error) {
+                requestFailed(sample, error, null);
+                return;
+            }
+            final CelineFrameReadinessV85.Frame expected = state.frame;
+            final long deadline = state.sampleDeadline;
+            final AtomicBoolean claimed = new AtomicBoolean();
+            final boolean accepted;
+            try {
+                accepted = CelineApi29PixelCopyDispatchV85.submit(() -> {
+                    if (cancelled || SystemClock.elapsedRealtime() >= deadline
+                            || expected == null || presentedFrame != expected
+                            || expected.surface != softwareSurfaceSerial
+                            || expected.render != softwareRenderSerial
+                            || appliedSurfaceSerial != expected.surface
+                            || !softwareSurfaceValid || !running || softwareRemovalRequested
+                            || renderError != null) {
+                        postApi29Failure(sample, claimed, null, "stale/late API29 request before native copy");
+                        return;
+                    }
+                    try {
+                        PixelCopy.request(source, sample, result -> {
+                            if (claimed.compareAndSet(false, true)) copied.onPixelCopyFinished(result);
+                        }, handler);
+                    } catch (Throwable error) {
+                        postApi29Failure(sample, claimed, error, null);
+                        return;
+                    }
+                    logRequestReturned(requestStarted);
+                });
+            } catch (Throwable error) {
+                requestFailed(sample, error, "API29 copy dispatch failed");
+                return;
+            }
+            // No queue of pending native copies across candidate generations.
+            if (!accepted) requestFailed(sample, null, "API29 copy owner busy");
+        }
+
+        private void logRequestReturned(long requestStarted) {
             long requestReturned = SystemClock.elapsedRealtime();
             if (requestReturned - requestStarted >= 250L) {
                 Celine3DDiagnostics.record(appContext, "VIS-495", "PixelCopy request returned",
