@@ -1103,7 +1103,8 @@ public final class Celine3DView extends FrameLayout {
                 "surfaceGeneration=" + frame.surface + " renderGeneration=" + frame.render);
     }
 
-    private CelineFrameReadinessV85.Frame currentReadyFrame() {
+    // UI transition guard uses the same generation identity as visibility probes.
+    CelineFrameReadinessV85.Frame currentReadyFrame() {
         CelineFrameReadinessV85.Frame frame = presentedFrame;
         return isAttachedToWindow() && getWidth() > 0 && getHeight() > 0
                 && isSurfaceReady() && frameEpochCurrent(frame) ? frame : null;

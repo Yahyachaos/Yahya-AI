@@ -364,19 +364,31 @@ PY
 # above the reparenting stage until CALL has produced a new stable SurfaceView frame.
 # Record the current release count so the visual CALL proof cannot accidentally
 # capture that stale HOME bridge frame.
-CALL_READY_BEFORE="$(adb logcat -d | grep -c 'V80-512' || true)"
+stage_ready_count() {
+  local target="$1"
+  if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+    [[ "$PID" =~ ^[1-9][0-9]*$ ]] || return 1
+    adb logcat -d -v threadtime | awk -v pid="$PID" -v target="$target" '
+      $3 == pid && /V80-512/ && index($0, " target=" target " ") &&
+      /transitionGeneration=[0-9]+ surfaceGeneration=[0-9]+ renderGeneration=[0-9]+ composedDisplayVerified=false/ { n++ }
+      END { print n+0 }'
+  else
+    adb logcat -d | awk '/V80-512/ { n++ } END { print n+0 }'
+  fi
+}
+CALL_READY_BEFORE="$(stage_ready_count CALL)" || fail "CALL readiness baseline unavailable"
 adb shell input tap "$TAP_X" "$TAP_Y"
 sleep 7
 wait_for_log 'target=CALL eased=true snap=false' 'eased central HOME-to-CALL handoff'
 wait_for_log 'V80-420' 'central layered CALL presence'
-CALL_READY_NOW="$(adb logcat -d | grep -c 'V80-512' || true)"
+CALL_READY_NOW="$(stage_ready_count CALL)" || fail "CALL readiness capture unavailable"
 for _ in $(seq 1 25); do
   if [[ "$CALL_READY_NOW" -gt "$CALL_READY_BEFORE" ]]; then
     echo "Ready: direct CALL surface frame after HOME"
     break
   fi
   sleep 1
-  CALL_READY_NOW="$(adb logcat -d | grep -c 'V80-512' || true)"
+  CALL_READY_NOW="$(stage_ready_count CALL)" || fail "CALL readiness capture unavailable"
 done
 [[ "$CALL_READY_NOW" -gt "$CALL_READY_BEFORE" ]] ||
   fail "CALL SurfaceView did not publish a new direct V80-512 frame after HOME"
@@ -389,6 +401,9 @@ adb exec-out screencap -p > real-candidate-call.png || fail "CALL screenshot fai
 dump_ui_with_retry /sdcard/celine-real-call.xml real-candidate-call.xml CALL
 grep -q 'Live mit Celin' real-candidate-call.xml || fail "CALL overlay missing"
 grep -q 'Celin 3D Ansicht' real-candidate-call.xml || fail "CALL 3D stage missing"
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  [[ "$(stage_ready_count CALL)" = "$CALL_READY_NOW" ]] || fail "CALL readiness changed across PNG/XML capture"
+fi
 CALL_RENDER_RC=0
 python3 ci/check-real-celine-render.py real-candidate-call.png CALL || CALL_RENDER_RC=$?
 CALL_PRESENCE_RC=0
@@ -400,18 +415,18 @@ printf '%s\n' "CALL_RENDER_RC=$CALL_RENDER_RC" "CALL_PRESENCE_RC=$CALL_PRESENCE_
 # surface/room is rebuilt. Do not capture that intentionally stale bridge frame as HOME evidence;
 # wait for a NEW V80-512 after the return, which means the cover has been replaced by a direct,
 # stable target SurfaceView frame.
-RETURN_READY_BEFORE="$(adb logcat -d | grep -c 'V80-512' || true)"
+RETURN_READY_BEFORE="$(stage_ready_count HOME)" || fail "RETURN readiness baseline unavailable"
 adb shell input keyevent 4
 sleep 5
 wait_for_log 'target=HOME eased=true snap=false' 'eased central CALL-to-HOME handoff'
-RETURN_READY_NOW="$(adb logcat -d | grep -c 'V80-512' || true)"
+RETURN_READY_NOW="$(stage_ready_count HOME)" || fail "RETURN readiness capture unavailable"
 for _ in $(seq 1 25); do
   if [[ "$RETURN_READY_NOW" -gt "$RETURN_READY_BEFORE" ]]; then
     echo "Ready: direct HOME surface frame after CALL"
     break
   fi
   sleep 1
-  RETURN_READY_NOW="$(adb logcat -d | grep -c 'V80-512' || true)"
+  RETURN_READY_NOW="$(stage_ready_count HOME)" || fail "RETURN readiness capture unavailable"
 done
 [[ "$RETURN_READY_NOW" -gt "$RETURN_READY_BEFORE" ]] ||
   fail "HOME SurfaceView did not publish a new direct V80-512 frame after CALL"
@@ -421,6 +436,9 @@ adb exec-out screencap -p > real-candidate-home-return.png || fail "HOME-return 
 dump_ui_with_retry /sdcard/celine-real-return.xml real-candidate-home-return.xml HOME_RETURN
 grep -q 'Mit Celin' real-candidate-home-return.xml || fail "HOME did not recover"
 grep -q 'Celin 3D Ansicht' real-candidate-home-return.xml || fail "HOME-return 3D stage missing"
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  [[ "$(stage_ready_count HOME)" = "$RETURN_READY_NOW" ]] || fail "HOME readiness changed across PNG/XML capture"
+fi
 HOME_RETURN_RENDER_RC=0
 python3 ci/check-real-celine-render.py real-candidate-home-return.png HOME_RETURN || HOME_RETURN_RENDER_RC=$?
 HOME_RETURN_PRESENCE_RC=0
