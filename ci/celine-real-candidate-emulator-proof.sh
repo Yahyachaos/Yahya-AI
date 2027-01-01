@@ -10,8 +10,8 @@ MEASURED_V85_SHA="f54ce849fae239e2a4c6343508f5facb18c6a14c5e6ae6a88e05a913a0e57b
 
 api29_capture_pid=
 guest_trace_requested=false
-# One bounded guest graphics trace: API29 extends through the original HOME capture;
-# API35 keeps the existing startup/readiness window.
+# One bounded guest graphics trace: API29 covers the actual CALL tap through its
+# first hierarchy failure (or success); API35 keeps its startup/readiness window.
 # Host timestamps are observational only, not a guest-frame or pixel assertion.
 guest_trace_note() {
   printf '%s HOST_UTC=%s\n' "$1" "$(date -u +%FT%T.%NZ)" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
@@ -24,8 +24,21 @@ guest_trace_start() {
     timeout --kill-after=1s 3s adb shell cat /proc/uptime || echo GUEST_UPTIME_UNAVAILABLE
     timeout --kill-after=1s 5s adb shell atrace --list_categories || echo TRACE_CATEGORIES_UNAVAILABLE
   } > "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt" 2>&1
+  local -a trace_categories=(gfx view)
+  local category
+  if [[ "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+    printf '%s\n' TRACE_WINDOW=CALL >> "real-candidate-api29-trace-status.txt"
+    for category in input wm; do
+      if grep -Eq "^[[:space:]]*${category}[[:space:]]+-" real-candidate-api29-trace-status.txt; then
+        trace_categories+=("$category")
+      else
+        printf 'TRACE_CATEGORY_UNAVAILABLE=%s\n' "$category" >> real-candidate-api29-trace-status.txt
+      fi
+    done
+  fi
+  printf 'TRACE_CATEGORIES=%s\n' "${trace_categories[*]}" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
   guest_trace_requested=true
-  if timeout --kill-after=1s 8s adb shell atrace --async_start -b 8192 gfx view >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt" 2>&1; then
+  if timeout --kill-after=1s 8s adb shell atrace --async_start -b 8192 "${trace_categories[@]}" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt" 2>&1; then
     echo TRACE_START_RC=0 >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
   else
     echo "TRACE_START_RC=$?" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
@@ -165,11 +178,61 @@ require_v85_material_pose() {
   fi
 }
 
+api29_call_failure_diagnostics() {
+  local prefix="$1" rc=0 name
+  # Freeze the actual CALL interval at the first failed dump, not at HOME startup.
+  guest_trace_stop first-call-hierarchy-failure || true
+  for name in window input accessibility; do
+    rc=0
+    timeout --kill-after=1s 3s adb shell dumpsys "$name" > "${prefix}.${name}.stdout" 2> "${prefix}.${name}.stderr" || rc=$?
+    printf '%s_RC=%s HOST_UTC=%s\n' "$name" "$rc" "$(date -u +%FT%T.%NZ)" >> "${prefix}.status"
+  done
+}
+
+api29_call_dump_attempt() {
+  local remote="$1" local_file="$2" prefix="$3" shell_rc=0 pull_rc=NOT_RUN
+  rm -f "$local_file" "${local_file}.tmp" || return 1
+  printf 'BEGIN_HOST_UTC=%s\n' "$(date -u +%FT%T.%NZ)" > "${prefix}.status"
+  adb shell "rm -f '$remote' || exit \$?; uiautomator dump '$remote'; dump_rc=\$?; test -s '$remote'; file_rc=\$?; printf 'DUMP_RC=%s FILE_RC=%s\n' \"\$dump_rc\" \"\$file_rc\"; test \"\$dump_rc\" -eq 0 && test \"\$file_rc\" -eq 0" > "${prefix}.dump.stdout" 2> "${prefix}.dump.stderr" || shell_rc=$?
+  if (( shell_rc == 0 )) && grep -Fxq 'DUMP_RC=0 FILE_RC=0' "${prefix}.dump.stdout"; then
+    pull_rc=0
+    adb pull "$remote" "${local_file}.tmp" > "${prefix}.pull.stdout" 2> "${prefix}.pull.stderr" || pull_rc=$?
+  fi
+  printf 'ADB_SHELL_RC=%s PULL_RC=%s END_HOST_UTC=%s\n' "$shell_rc" "$pull_rc" "$(date -u +%FT%T.%NZ)" >> "${prefix}.status"
+  if [[ "$pull_rc" == 0 && -s "${local_file}.tmp" ]]; then
+    mv "${local_file}.tmp" "$local_file" || return 1
+    return 0
+  fi
+  rm -f "${local_file}.tmp"
+  return 1
+}
+
 dump_ui_with_retry() {
   local remote="$1"
   local local_file="$2"
   local label="$3"
   local attempt
+  if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 && "$label" == CALL ]]; then
+    local prefix
+    mkdir -p real-candidate-api29-call-diagnostics || fail "CALL diagnostics directory unavailable"
+    for attempt in $(seq 1 8); do
+      prefix="real-candidate-api29-call-diagnostics/attempt-$attempt"
+      if [[ "$guest_trace_requested" == true ]]; then guest_trace_note "CALL_DUMP_${attempt}_BEGIN" || true; fi
+      if api29_call_dump_attempt "$remote" "$local_file" "$prefix"; then
+        if [[ "$guest_trace_requested" == true ]]; then
+          guest_trace_note "CALL_DUMP_${attempt}_SUCCESS" || true
+          guest_trace_stop call-hierarchy-success || true
+        fi
+        echo "Ready: $label UI hierarchy (attempt $attempt)"
+        return 0
+      fi
+      if [[ "$guest_trace_requested" == true ]]; then guest_trace_note "CALL_DUMP_${attempt}_FAILURE" || true; fi
+      echo "Retry: $label UI hierarchy unavailable (attempt $attempt/8)"
+      if (( attempt == 1 )); then api29_call_failure_diagnostics "$prefix" || true; fi
+      sleep 2
+    done
+    fail "$label UI hierarchy unavailable after retries"
+  fi
   for attempt in $(seq 1 8); do
     if adb shell "rm -f '$remote'; uiautomator dump '$remote' >/dev/null 2>&1; test -s '$remote'" >/dev/null 2>&1 \
       && adb pull "$remote" "$local_file" >/dev/null 2>&1 \
@@ -262,7 +325,7 @@ if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; t
   api29_capture_pid=$!
   echo "API29_POST_INSTALL_BEGIN activity-start"
 fi
-guest_trace_start || true
+if [[ "${EXPECTED_EMULATOR_API:-}" != 29 ]]; then guest_trace_start || true; fi
 adb shell am start -W -n "$ACTIVITY"
 if [[ -n "$api29_capture_pid" ]]; then echo "API29_POST_INSTALL_END activity-start rc=0"; fi
 wait_for_log 'V61-110' 'packaged production rig-scale correction'
@@ -275,11 +338,7 @@ else
   wait_for_log 'V75-160' 'v75 semantic material ownership after V39'
 fi
 wait_for_log 'CTL-350' 'confirmed 3D activation after visible-frame probe'
-if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
-  guest_trace_note ACTIVATION_OBSERVED || true
-else
-  guest_trace_stop visible-activation || true
-fi
+guest_trace_stop visible-activation || true
 wait_for_log 'V80-400' 'central production root/body/head owner binding'
 wait_for_log 'V80-410' 'central layered HOME presence'
 
@@ -292,21 +351,7 @@ sleep 2
 PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' || true)"
 [[ -n "$PID" ]] || fail "process died before HOME proof"
 
-if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
-  # No extra guest command or artificial wait before this original screenshot.
-  # The moved trace-stop/dumpsys overhead is timestamped separately afterward.
-  guest_trace_note HOME_CAPTURE_BEGIN || true
-  if adb exec-out screencap -p > real-candidate-home.png; then
-    guest_trace_note HOME_CAPTURE_END_RC=0 || true
-  else
-    home_capture_rc=$?
-    guest_trace_note "HOME_CAPTURE_END_RC=$home_capture_rc" || true
-    fail "HOME screenshot failed"
-  fi
-  guest_trace_stop first-home-capture || true
-else
-  adb exec-out screencap -p > real-candidate-home.png || fail "HOME screenshot failed"
-fi
+adb exec-out screencap -p > real-candidate-home.png || fail "HOME screenshot failed"
 dump_ui_with_retry /sdcard/celine-real-home.xml real-candidate-home.xml HOME
 
 grep -q 'Celin 3D Ansicht' real-candidate-home.xml || fail "HOME 3D stage missing"
@@ -377,7 +422,14 @@ stage_ready_count() {
   fi
 }
 CALL_READY_BEFORE="$(stage_ready_count CALL)" || fail "CALL readiness baseline unavailable"
+if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+  guest_trace_start || true
+  guest_trace_note CALL_TAP_BEGIN || true
+fi
 adb shell input tap "$TAP_X" "$TAP_Y"
+if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+  guest_trace_note CALL_TAP_END_RC=0 || true
+fi
 sleep 7
 wait_for_log 'target=CALL eased=true snap=false' 'eased central HOME-to-CALL handoff'
 wait_for_log 'V80-420' 'central layered CALL presence'
@@ -397,7 +449,9 @@ PID_CALL="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' || true)"
 [[ -n "$PID_CALL" ]] || fail "process died opening CALL"
 # Capture the direct CALL frame before querying accessibility. A transient
 # UiTestAutomationBridge null-root must never discard an otherwise valid CALL frame.
+if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then guest_trace_note CALL_CAPTURE_BEGIN || true; fi
 adb exec-out screencap -p > real-candidate-call.png || fail "CALL screenshot failed"
+if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then guest_trace_note CALL_CAPTURE_END_RC=0 || true; fi
 dump_ui_with_retry /sdcard/celine-real-call.xml real-candidate-call.xml CALL
 grep -q 'Live mit Celin' real-candidate-call.xml || fail "CALL overlay missing"
 grep -q 'Celin 3D Ansicht' real-candidate-call.xml || fail "CALL 3D stage missing"
