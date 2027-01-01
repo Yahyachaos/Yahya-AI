@@ -133,6 +133,8 @@ public final class Celine3DView extends FrameLayout {
     private CelineFrameReadinessV85.Frame softwareCameraProofEpoch;
     private int softwareCameraGuardRenderables;
     private int softwareFrameTraceCount;
+    private final CelineNativeFrameTransactionV85 softwareNativeFrame =
+            new CelineNativeFrameTransactionV85();
     private volatile Engine engine;
     private volatile Renderer renderer;
     private volatile Scene scene;
@@ -255,6 +257,8 @@ public final class Celine3DView extends FrameLayout {
                 // Pose/camera work can outlive a UI generation. Never admit a
                 // new native frame for that expired generation.
                 if (!softwareFrameCurrent(serial, surfaceSerial, frameChain)) return;
+                // Enter before the native call: even a throwing beginFrame is uncertain.
+                softwareNativeFrame.enterFrame(frameChain, surfaceSerial, serial);
                 if (renderer.beginFrame(frameChain, frameNanos)) {
                     final boolean eligibleAfterBegin = softwareFrameCurrent(serial, surfaceSerial, frameChain);
                     if (trace) traceSoftwareFrame(attempt, eligibleAfterBegin ? "begin" : "begin-retired", started, serial);
@@ -265,6 +269,7 @@ public final class Celine3DView extends FrameLayout {
                     renderer.render(filamentView);
                     if (trace) traceSoftwareFrame(attempt, "render-return", started, serial);
                     renderer.endFrame();
+                    softwareNativeFrame.closeFrame(frameChain, surfaceSerial, serial);
                     if (trace) traceSoftwareFrame(attempt, "submitted-not-presented", started, serial);
                     if (eligibleAfterBegin && softwareFrameCurrent(serial, surfaceSerial, frameChain)) {
                         publishCompletedFrame(ready);
@@ -276,8 +281,9 @@ public final class Celine3DView extends FrameLayout {
                                     "Surface=" + softwareWidth + "x" + softwareHeight);
                         }
                     }
-                } else if (trace) {
-                    traceSoftwareFrame(attempt, "begin-skipped", started, serial);
+                } else {
+                    softwareNativeFrame.closeFrame(frameChain, surfaceSerial, serial);
+                    if (trace) traceSoftwareFrame(attempt, "begin-skipped", started, serial);
                 }
             }
         } catch (Throwable error) {
@@ -475,7 +481,7 @@ public final class Celine3DView extends FrameLayout {
                 if (SOFTWARE_EMULATOR) {
                     softwareSurfaceValid = true;
                     softwareRenderHandler.post(() -> {
-                        if (softwareRemovalRequested || serial != softwareSurfaceSerial) return;
+                        if (softwareRemovalRequested || serial != softwareSurfaceSerial || renderError != null) return;
                         try { createSwapChain(holder); }
                         catch (Throwable error) {
                             renderError = error;
@@ -501,9 +507,10 @@ public final class Celine3DView extends FrameLayout {
                     softwareHeight = height;
                     softwareSurfaceValid = true;
                     softwareRenderHandler.post(() -> {
-                        if (softwareRemovalRequested || serial != softwareSurfaceSerial) return;
+                        if (softwareRemovalRequested || serial != softwareSurfaceSerial || renderError != null) return;
                         try {
                             if (swapChain == null) createSwapChain(holder);
+                            if (swapChain == null || renderError != null) return;
                             resizeViewport(width, height);
                             if (width > 0 && height > 0 && swapChain != null && renderError == null) {
                                 appliedSurfaceSerial = serial;
@@ -879,18 +886,22 @@ public final class Celine3DView extends FrameLayout {
     }
 
     private void createSwapChain(SurfaceHolder holder) {
+        if (SOFTWARE_EMULATOR && (renderError != null || !softwareNativeFrame.isIdle())) return;
         if (holder == null || holder.getSurface() == null || !holder.getSurface().isValid()) {
             Celine3DDiagnostics.record(appContext, "REN-321", "SwapChain übersprungen", "Surface ungültig");
             return;
         }
         destroySwapChain();
+        if (SOFTWARE_EMULATOR && (renderError != null || !softwareNativeFrame.isIdle())) return;
         swapChain = engine.createSwapChain(holder.getSurface());
         Celine3DDiagnostics.record(appContext, "REN-321", "SwapChain erstellt", "swapChain=" + (swapChain != null));
     }
 
     private void destroySwapChain() {
         try {
+            if (SOFTWARE_EMULATOR) softwareNativeFrame.requireIdle();
             if (swapChain != null) {
+                if (SOFTWARE_EMULATOR) softwareNativeFrame.beginRetirementMutation();
                 engine.destroySwapChain(swapChain);
                 // Real production v83 emulator #54 (run 40555928281) recorded
                 // am_anr while BACK returned from CALL; its software GPU
@@ -901,14 +912,22 @@ public final class Celine3DView extends FrameLayout {
                 // submits deferred swapchain destruction without synchronously
                 // waiting for the virtual GPU. Physical devices retain the
                 // prior synchronous surface teardown until separately tested.
-                if (SOFTWARE_EMULATOR) engine.flush();
-                else engine.flushAndWait();
+                if (SOFTWARE_EMULATOR) {
+                    engine.flush();
+                    softwareNativeFrame.finishRetirementMutation();
+                } else engine.flushAndWait();
                 swapChain = null;
             }
         } catch (Throwable e) {
-            renderError = e;
-            swapChain = null;
-            Celine3DDiagnostics.error(appContext, "REN-394", "SwapChain destroy FEHLER", e);
+            if (SOFTWARE_EMULATOR) {
+                // Quarantine an uncertain native transaction. Never retry a destroy
+                // or clear its identity merely because a Java exception was caught.
+                recordSoftwareRetirementFailure(e);
+            } else {
+                renderError = e;
+                swapChain = null;
+                Celine3DDiagnostics.error(appContext, "REN-394", "SwapChain destroy FEHLER", e);
+            }
         }
     }
 
@@ -1135,13 +1154,13 @@ public final class Celine3DView extends FrameLayout {
                 return;
             }
             inFlight = true;
+            final long requestStarted = SystemClock.elapsedRealtime();
             try {
                 PixelCopy.request(surfaceView, sample, result -> {
                     inFlight = false;
                     boolean visible = false;
                     String detail = "pixelCopy=" + result;
                     try {
-                        if (state.terminal) return;
                         int[] stats = modelPixelStats(sample);
                         visible = result == PixelCopy.SUCCESS && stats[0] >= stats[1];
                         detail += " bright=" + stats[0] + " required=" + stats[1];
@@ -1151,8 +1170,13 @@ public final class Celine3DView extends FrameLayout {
                     } finally {
                         sample.recycle();
                     }
-                    if (invalidAttachment() || !state.canAccept(currentReadyFrame(),
-                            SystemClock.elapsedRealtime())) {
+                    final long callbackAt = SystemClock.elapsedRealtime();
+                    if (state.terminal || invalidAttachment() || !state.canAccept(currentReadyFrame(), callbackAt)) {
+                        // Retain actual result and latency even when rejected. No late acceptance.
+                        Celine3DDiagnostics.record(appContext, "VIS-496", "PixelCopy result rejected",
+                                detail + " requestAt=" + requestStarted + " callbackAt=" + callbackAt
+                                        + " elapsedMs=" + (callbackAt - requestStarted)
+                                        + " deadline=" + state.sampleDeadline + " terminal=" + state.terminal);
                         finish(false, "stale/fatal/late pixel callback");
                     } else if (visible) {
                         finish(true, detail);
@@ -1168,6 +1192,13 @@ public final class Celine3DView extends FrameLayout {
                 sample.recycle();
                 Celine3DDiagnostics.error(appContext, "VIS-497", "PixelCopy Exception", error);
                 if (state.remaining <= 0) finish(false, "pixel request attempts exhausted");
+                return;
+            }
+            long requestReturned = SystemClock.elapsedRealtime();
+            if (requestReturned - requestStarted >= 250L) {
+                Celine3DDiagnostics.record(appContext, "VIS-495", "PixelCopy request returned",
+                        "requestAt=" + requestStarted + " returnedAt=" + requestReturned
+                                + " elapsedMs=" + (requestReturned - requestStarted));
             }
         }
     }
@@ -1209,11 +1240,18 @@ public final class Celine3DView extends FrameLayout {
         if (!SOFTWARE_EMULATOR) choreographer.removeFrameCallback(frameCallback);
     }
 
+    private void recordSoftwareRetirementFailure(Throwable error) {
+        running = false;
+        if (renderError == null) renderError = error;
+        // Preserve the original render failure; record this failure separately.
+        Celine3DDiagnostics.error(appContext, "REN-394", "Software native retirement unresolved; restart required", error);
+    }
+
     // Only the controller's permanent rejection uses this asynchronous retirement.
     // No GPU drain or owner wait occurs on the UI. A rejected drain cannot be
     // reported as a clean removal. An OS-driven detach is not covered by this path.
     void retireRejectedCandidate(Runnable removeOnUi) {
-        if (!SOFTWARE_EMULATOR || !isAttachedToWindow()) {
+        if (!SOFTWARE_EMULATOR) {
             stopRendering();
             removeOnUi.run();
             return;
@@ -1224,6 +1262,9 @@ public final class Celine3DView extends FrameLayout {
         final Handler ui = new Handler(android.os.Looper.getMainLooper());
         if (!softwareRenderHandler.post(() -> {
             try {
+                // A flush cannot prove that a throwing begin/render/end closed a frame.
+                // Quarantine the owner/chain instead of a blind retry or UI wait.
+                softwareNativeFrame.beginRetirementMutation();
                 if (swapChain != null) {
                     engine.destroySwapChain(swapChain);
                     swapChain = null;
@@ -1231,16 +1272,15 @@ public final class Celine3DView extends FrameLayout {
                 if (engine != null && !engine.flushAndWait(com.google.android.filament.Fence.WAIT_FOR_EVER)) {
                     throw new IllegalStateException("Rejected candidate native retirement not confirmed");
                 }
+                softwareNativeFrame.finishRetirementMutation();
                 if (!ui.post(removeOnUi)) {
                     throw new IllegalStateException("UI rejected retired candidate removal");
                 }
             } catch (Throwable error) {
-                renderError = error;
-                Celine3DDiagnostics.error(appContext, "REN-394", "Rejected candidate retirement FEHLER", error);
+                recordSoftwareRetirementFailure(error);
             }
         })) {
-            renderError = new IllegalStateException("Filament owner rejected candidate retirement");
-            Celine3DDiagnostics.error(appContext, "REN-394", "Rejected candidate retirement FEHLER", renderError);
+            recordSoftwareRetirementFailure(new IllegalStateException("Filament owner rejected candidate retirement"));
         }
     }
 
