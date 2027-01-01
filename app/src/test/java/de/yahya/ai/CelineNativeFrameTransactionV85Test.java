@@ -43,6 +43,46 @@ public final class CelineNativeFrameTransactionV85Test {
             } catch (RuntimeException error) { if (primary == null) primary = error; }
         }
     }
+    private static void checkRoomDispatch(FakeNative nativeOwner, boolean allow) {
+        final boolean[] roomPresent = {true};
+        final int[] mutations = {0}, blocked = {0};
+        RuntimeException primary = nativeOwner.primary;
+        Runnable release = () -> {
+            if (roomPresent[0]) { roomPresent[0] = false; mutations[0]++; }
+        };
+        java.util.function.Consumer<IllegalStateException> reject = error -> {
+            blocked[0]++;
+            if (nativeOwner.primary == null) nativeOwner.primary = error;
+        };
+        // Both independently queued detach callers must cross the same gate.
+        check(nativeOwner.transaction.runIdleOperation(release, reject) == allow);
+        check(nativeOwner.transaction.runIdleOperation(release, reject) == allow);
+        check(mutations[0] == (allow ? 1 : 0) && roomPresent[0] != allow);
+        check(blocked[0] == (allow ? 0 : 2) && nativeOwner.primary == primary);
+    }
+
+    private static void roomDispatchChecks() {
+        for (boolean skip : new boolean[]{false, true}) {
+            FakeNative good = new FakeNative(); good.frame("", skip, false);
+            checkRoomDispatch(good, true);
+        }
+        for (String fault : new String[]{"begin", "render", "end"}) {
+            FakeNative bad = new FakeNative(); bad.frame(fault, false, false);
+            checkRoomDispatch(bad, false);
+        }
+        for (String fault : new String[]{"destroy", "flush"}) {
+            FakeNative bad = new FakeNative(); bad.frame("", false, false); bad.retire(fault);
+            checkRoomDispatch(bad, false);
+        }
+        // A genuine operation exception is not an admission rejection.
+        CelineNativeFrameTransactionV85 idle = new CelineNativeFrameTransactionV85();
+        RuntimeException failure = new IllegalStateException("room operation failed");
+        try {
+            idle.runIdleOperation(() -> { throw failure; }, e -> { throw new AssertionError(e); });
+            throw new AssertionError("operation failure lost");
+        } catch (RuntimeException error) { check(error == failure && idle.isIdle()); }
+    }
+
     public static void main(String[] args) {
         FakeNative healthy = new FakeNative();
         healthy.frame("", false, false); healthy.retire("");
@@ -74,6 +114,7 @@ public final class CelineNativeFrameTransactionV85Test {
         check(rejected(() -> state.closeFrame(chain, 2, 8)) && !state.isIdle());
         state.closeFrame(chain, 2, 7); check(state.isIdle());
         check(rejected(() -> state.closeFrame(chain, 2, 7)));
+        roomDispatchChecks();
         System.out.println("CelineNativeFrameTransactionV85Test PASS " + checks + "/" + checks);
     }
 }

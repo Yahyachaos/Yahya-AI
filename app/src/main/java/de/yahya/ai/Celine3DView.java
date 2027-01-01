@@ -329,12 +329,31 @@ public final class Celine3DView extends FrameLayout {
     void dispatchFilamentWork(Runnable operation) {
         if (operation == null) return;
         if (isFilamentOwnerThread()) {
-            operation.run();
+            runFilamentWorkOnOwner(operation);
         } else if (SOFTWARE_EMULATOR) {
-            softwareRenderHandler.post(operation);
+            if (!softwareRenderHandler.post(() -> runFilamentWorkOnOwner(operation))) {
+                presentedFrame = null;
+                recordSoftwareRetirementFailure(new IllegalStateException("Filament owner rejected native work"));
+            }
         } else {
             post(operation);
         }
+    }
+
+    private void runFilamentWorkOnOwner(Runnable operation) {
+        if (!SOFTWARE_EMULATOR) {
+            operation.run();
+            return;
+        }
+        // Both Backdrop and Avatar detach call Room.release through this entry.
+        // Check at actual execution, not at enqueue: a previous native frame
+        // or retirement can have failed on the owner while this work waited.
+        // The entire Room operation (including STATES.remove) must be excluded
+        // on uncertainty. Retain the state/handles and the original failure.
+        softwareNativeFrame.runIdleOperation(operation, error -> {
+            presentedFrame = null;
+            recordSoftwareRetirementFailure(error);
+        });
     }
 
     static boolean usesSoftwareRenderThread() { return SOFTWARE_EMULATOR; }

@@ -33,6 +33,20 @@ final class CelineNativeFrameTransactionV85 {
         }
     }
 
+    // Admission must happen on the owner when queued work actually executes,
+    // before Room can remove its state or mutate any native resource.
+    boolean runIdleOperation(Runnable operation,
+            java.util.function.Consumer<IllegalStateException> blocked) {
+        try {
+            requireIdle();
+        } catch (IllegalStateException unresolved) {
+            blocked.accept(unresolved);
+            return false;
+        }
+        operation.run();
+        return true;
+    }
+
     void beginRetirementMutation() {
         requireIdle();
         retirementMutation = true;
