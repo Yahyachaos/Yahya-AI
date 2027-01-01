@@ -434,6 +434,14 @@ stage_ready_count() {
     adb logcat -d | awk '/V80-512/ { n++ } END { print n+0 }'
   fi
 }
+# Both stages and their generations, V45's real visibility verdict and PID
+# must remain unchanged across screenshot/XML and immediately before BACK.
+current_stage_token() {
+  local target="$1" live_pid
+  live_pid="$(adb shell pidof "$PACKAGE" | tr -d '\r')" || return 1
+  [[ "$live_pid" = "$PID" && "$PID" =~ ^[1-9][0-9]*$ ]] || return 1
+  adb logcat -d -v threadtime | python3 ci/celine_call_stage_proof.py token "$PID" "$target"
+}
 CALL_READY_BEFORE="$(stage_ready_count CALL)" || fail "CALL readiness baseline unavailable"
 if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
   if guest_trace_start CALL; then guest_trace_note CALL_TAP_BEGIN || true; fi
@@ -446,16 +454,23 @@ sleep 7
 wait_for_log 'target=CALL eased=true snap=false' 'eased central HOME-to-CALL handoff'
 wait_for_log 'V80-420' 'central layered CALL presence'
 CALL_READY_NOW="$(stage_ready_count CALL)" || fail "CALL readiness capture unavailable"
+CALL_TOKEN=
 for _ in $(seq 1 25); do
   if [[ "$CALL_READY_NOW" -gt "$CALL_READY_BEFORE" ]]; then
-    echo "Ready: direct CALL surface frame after HOME"
-    break
+    if [[ "$EXPECT_MEASURED_V85" != true ]] || CALL_TOKEN="$(current_stage_token CALL)"; then
+      echo "Ready: direct CALL surface and current visibility verdict after HOME"
+      break
+    fi
   fi
   sleep 1
   CALL_READY_NOW="$(stage_ready_count CALL)" || fail "CALL readiness capture unavailable"
 done
 [[ "$CALL_READY_NOW" -gt "$CALL_READY_BEFORE" ]] ||
   fail "CALL SurfaceView did not publish a new direct V80-512 frame after HOME"
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  [[ -n "$CALL_TOKEN" && "$(current_stage_token CALL)" = "$CALL_TOKEN" ]] ||
+    fail "CALL stage/visibility generation not current before screenshot"
+fi
 
 PID_CALL="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' || true)"
 [[ -n "$PID_CALL" ]] || fail "process died opening CALL"
@@ -465,10 +480,13 @@ if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]];
 adb exec-out screencap -p > real-candidate-call.png || fail "CALL screenshot failed"
 if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then guest_trace_note CALL_CAPTURE_END_RC=0 || true; fi
 dump_ui_with_retry /sdcard/celine-real-call.xml real-candidate-call.xml CALL
-grep -q 'Live mit Celin' real-candidate-call.xml || fail "CALL overlay missing"
 grep -q 'Celin 3D Ansicht' real-candidate-call.xml || fail "CALL 3D stage missing"
 if [[ "$EXPECT_MEASURED_V85" == true ]]; then
-  [[ "$(stage_ready_count CALL)" = "$CALL_READY_NOW" ]] || fail "CALL readiness changed across PNG/XML capture"
+  python3 ci/celine_call_stage_proof.py xml "$PACKAGE" CALL real-candidate-call.xml || fail "current CALL controls missing"
+  [[ "$(stage_ready_count CALL)" = "$CALL_READY_NOW" && "$(current_stage_token CALL)" = "$CALL_TOKEN" ]] ||
+    fail "CALL/HOME or visibility generation changed across PNG/XML capture"
+else
+  grep -q 'Live mit Celin' real-candidate-call.xml || fail "CALL overlay missing"
 fi
 CALL_RENDER_RC=0
 python3 ci/check-real-celine-render.py real-candidate-call.png CALL || CALL_RENDER_RC=$?
@@ -482,6 +500,12 @@ printf '%s\n' "CALL_RENDER_RC=$CALL_RENDER_RC" "CALL_PRESENCE_RC=$CALL_PRESENCE_
 # wait for a NEW V80-512 after the return, which means the cover has been replaced by a direct,
 # stable target SurfaceView frame.
 RETURN_READY_BEFORE="$(stage_ready_count HOME)" || fail "RETURN readiness baseline unavailable"
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  [[ "$(current_stage_token CALL)" = "$CALL_TOKEN" ]] || fail "CALL already ended before BACK validation"
+  dump_ui_with_retry /sdcard/celine-real-preback.xml real-candidate-call-preback.xml CALL_PREBACK
+  python3 ci/celine_call_stage_proof.py xml "$PACKAGE" CALL real-candidate-call-preback.xml || fail "CALL no longer active before BACK"
+  [[ "$(current_stage_token CALL)" = "$CALL_TOKEN" ]] || fail "CALL/HOME generation changed before BACK"
+fi
 adb shell input keyevent 4
 sleep 5
 wait_for_log 'target=HOME eased=true snap=false' 'eased central CALL-to-HOME handoff'
@@ -498,12 +522,18 @@ done
   fail "HOME SurfaceView did not publish a new direct V80-512 frame after CALL"
 PID_RETURN="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' || true)"
 [[ -n "$PID_RETURN" ]] || fail "process died returning HOME"
+HOME_TOKEN=
+if [[ "$EXPECT_MEASURED_V85" == true ]]; then
+  HOME_TOKEN="$(current_stage_token HOME)" || fail "HOME return stage is not current"
+fi
 adb exec-out screencap -p > real-candidate-home-return.png || fail "HOME-return screenshot failed"
 dump_ui_with_retry /sdcard/celine-real-return.xml real-candidate-home-return.xml HOME_RETURN
 grep -q 'Mit Celin' real-candidate-home-return.xml || fail "HOME did not recover"
 grep -q 'Celin 3D Ansicht' real-candidate-home-return.xml || fail "HOME-return 3D stage missing"
 if [[ "$EXPECT_MEASURED_V85" == true ]]; then
-  [[ "$(stage_ready_count HOME)" = "$RETURN_READY_NOW" ]] || fail "HOME readiness changed across PNG/XML capture"
+  python3 ci/celine_call_stage_proof.py xml "$PACKAGE" HOME real-candidate-home-return.xml || fail "HOME controls not restored"
+  [[ "$(stage_ready_count HOME)" = "$RETURN_READY_NOW" && "$(current_stage_token HOME)" = "$HOME_TOKEN" ]] ||
+    fail "HOME/CALL generation changed across return PNG/XML capture"
 fi
 HOME_RETURN_RENDER_RC=0
 python3 ci/check-real-celine-render.py real-candidate-home-return.png HOME_RETURN || HOME_RETURN_RENDER_RC=$?

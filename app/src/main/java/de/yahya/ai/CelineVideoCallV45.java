@@ -70,7 +70,7 @@ final class CelineVideoCallV45 {
         Session session;
         synchronized (SESSIONS) { session = SESSIONS.get(activity); }
         return session != null && session.callActive
-                && (session.overlay == null || session.transitionCover != null);
+                && (session.entryVisibilityPending || session.overlay == null || session.transitionCover != null);
     }
 
     static void onPaused(Activity activity) {
@@ -100,6 +100,10 @@ final class CelineVideoCallV45 {
         boolean paused;
         long awaitingSince;
         long callStartedAt;
+        long callGeneration;
+        // Independent of the cover: the transition guard may clear its bitmap
+        // while the required V45 visibility probe still owns its deadline.
+        boolean entryVisibilityPending;
         long callTransitionReadyStartedAt;
 
         ViewGroup originalStageParent;
@@ -193,6 +197,8 @@ final class CelineVideoCallV45 {
             }
 
             callActive = true;
+            callGeneration++;
+            entryVisibilityPending = true;
             paused = false;
             muted = false;
             awaitingReply = false;
@@ -284,26 +290,28 @@ final class CelineVideoCallV45 {
 
             main.removeCallbacks(monitor);
             main.post(monitor);
+            final long generation = callGeneration;
             main.postDelayed(() -> {
-                if (!callActive) return;
+                if (!currentEntry(generation)) return;
                 CelineVideoChatV44.ensure(activity, activity.getWindow().getDecorView());
                 applyCallLens();
                 callTransitionReadyStartedAt = SystemClock.elapsedRealtime();
-                waitForStableCallStage(-1, -1, 0, 0);
+                waitForStableCallStage(generation, -1, -1, 0, 0);
             }, 280L);
         }
 
-        void waitForStableCallStage(int lastWidth, int lastHeight, int stablePasses, int attempts) {
-            if (!callActive) {
-                clearTransitionCover();
-                return;
-            }
+        boolean currentEntry(long generation) {
+            return callActive && entryVisibilityPending && callGeneration == generation;
+        }
+
+        void waitForStableCallStage(long generation, int lastWidth, int lastHeight, int stablePasses, int attempts) {
+            if (!currentEntry(generation)) return;
             Celine3DView threeD = find3D(avatarStage);
             if (threeD == null) {
                 if (attempts >= 40) {
                     abortCallAfterOverlay("Celine3DView missing while waiting for CALL stage");
                 } else {
-                    main.postDelayed(() -> waitForStableCallStage(lastWidth, lastHeight, 0, attempts + 1), 180L);
+                    main.postDelayed(() -> waitForStableCallStage(generation, lastWidth, lastHeight, 0, attempts + 1), 180L);
                 }
                 return;
             }
@@ -319,7 +327,7 @@ final class CelineVideoCallV45 {
                 return;
             }
             if (elapsed < 2800L || nextStable < 4) {
-                main.postDelayed(() -> waitForStableCallStage(width, height, nextStable, attempts + 1), 180L);
+                main.postDelayed(() -> waitForStableCallStage(generation, width, height, nextStable, attempts + 1), 180L);
                 return;
             }
 
@@ -327,41 +335,55 @@ final class CelineVideoCallV45 {
             final int expectedWidth = width;
             final int expectedHeight = height;
             threeD.verifyVisibleFrame(main, visible -> {
-                if (!callActive) return;
-                if (!visible) {
+                if (!currentEntry(generation)) return;
+                final CelineFrameReadinessV85.Frame visibleFrame = threeD.currentReadyFrame();
+                if (!visible || visibleFrame == null || find3D(avatarStage) != threeD) {
                     abortCallAfterOverlay("CALL production frame not visibly rendered");
                     return;
                 }
                 main.postDelayed(() -> {
-                    if (!callActive) return;
+                    if (!currentEntry(generation)) return;
                     int finalWidth = threeD.getWidth();
                     int finalHeight = threeD.getHeight();
                     if (finalWidth != expectedWidth || finalHeight != expectedHeight) {
-                        waitForStableCallStage(finalWidth, finalHeight, 0, attempts + 1);
+                        waitForStableCallStage(generation, finalWidth, finalHeight, 0, attempts + 1);
                         return;
                     }
-                    revealReadyCall();
+                    if (find3D(avatarStage) != threeD || threeD.currentReadyFrame() != visibleFrame
+                            || !CelineCallUpperBodyPresenceV55.isCallStage(threeD)) {
+                        abortCallAfterOverlay("CALL visibility generation retired before reveal");
+                        return;
+                    }
+                    revealReadyCall(generation, visibleFrame);
                 }, 220L);
             });
         }
 
-        void revealReadyCall() {
-            if (!callActive) return;
+        void revealReadyCall(long generation, CelineFrameReadinessV85.Frame frame) {
+            if (!currentEntry(generation)) return;
+            // Required, on-time visibility finished for this entry. The existing
+            // cover condition continues to suppress optional copies during fade.
+            entryVisibilityPending = false;
             Celine3DDiagnostics.record(activity, "V45-121", "CALL Übergang visuell bereit",
-                    "stableStage=true · productionFrameVisible=true · cameraLayoutSettled=true");
+                    "stableStage=true · productionFrameVisible=true · cameraLayoutSettled=true"
+                            + " callGeneration=" + generation + " surfaceGeneration=" + frame.surface
+                            + " renderGeneration=" + frame.render);
             ImageView cover = transitionCover;
             if (cover == null) {
                 scheduleListen(300L);
                 return;
             }
             cover.animate().alpha(0f).setDuration(180L).withEndAction(() -> {
-                clearTransitionCover();
-                if (callActive) scheduleListen(300L);
+                if (!callActive || callGeneration != generation) return;
+                if (transitionCover == cover) clearTransitionCover();
+                if (transitionCover == null) scheduleListen(300L);
             }).start();
         }
 
         void abortCallBeforeOverlay(String reason) {
             callActive = false;
+            entryVisibilityPending = false;
+            callGeneration++;
             paused = false;
             Celine3DDiagnostics.record(activity, "V45-128", "CALL Start vor Overlay abgebrochen", reason);
             clearTransitionCover();
@@ -372,11 +394,15 @@ final class CelineVideoCallV45 {
             Celine3DDiagnostics.record(activity, "V45-129", "CALL Übergang sicher abgebrochen", reason);
             Toast.makeText(activity, "Videochat wird sicher zurückgesetzt. Bitte erneut versuchen.", Toast.LENGTH_SHORT).show();
             endCall();
+            final long endedGeneration = callGeneration;
+            Runnable clearEndedCover = () -> {
+                if (!callActive && callGeneration == endedGeneration) clearTransitionCover();
+            };
             Celine3DView home = find3D(avatarStage);
             if (home != null) {
-                home.verifyVisibleFrame(main, visible -> main.postDelayed(this::clearTransitionCover, visible ? 120L : 650L));
+                home.verifyVisibleFrame(main, visible -> main.postDelayed(clearEndedCover, visible ? 120L : 650L));
             } else {
-                main.postDelayed(this::clearTransitionCover, 650L);
+                main.postDelayed(clearEndedCover, 650L);
             }
         }
 
@@ -640,6 +666,8 @@ final class CelineVideoCallV45 {
         void endCall() {
             if (!callActive) return;
             callActive = false;
+            entryVisibilityPending = false;
+            callGeneration++;
             paused = false;
             muted = false;
             awaitingReply = false;
@@ -674,6 +702,8 @@ final class CelineVideoCallV45 {
 
         void destroy() {
             callActive = false;
+            entryVisibilityPending = false;
+            callGeneration++;
             main.removeCallbacks(monitor);
             stopListeningOnly();
             clearTransitionCover();
