@@ -9,6 +9,36 @@ EXPECT_MEASURED_V85="${CELINE_EXPECT_MEASURED_V85:-false}"
 MEASURED_V85_SHA="f54ce849fae239e2a4c6343508f5facb18c6a14c5e6ae6a88e05a913a0e57bc2"
 
 api29_capture_pid=
+api35_trace_requested=false
+# One bounded guest graphics trace around the existing startup/readiness window.
+# Diagnostic only: do not infer presentation from endFrame or relax any gate.
+api35_trace_start() {
+  [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 35 ]] || return 0
+  {
+    printf 'START_HOST_UTC=%s\n' "$(date -u +%FT%T.%NZ)"
+    timeout --kill-after=1s 3s adb shell cat /proc/uptime || echo GUEST_UPTIME_UNAVAILABLE
+    timeout --kill-after=1s 5s adb shell atrace --list_categories || echo TRACE_CATEGORIES_UNAVAILABLE
+  } > real-candidate-api35-trace-status.txt 2>&1
+  api35_trace_requested=true
+  if timeout --kill-after=1s 8s adb shell atrace --async_start -b 8192 gfx view >> real-candidate-api35-trace-status.txt 2>&1; then
+    echo TRACE_START_RC=0 >> real-candidate-api35-trace-status.txt
+  else
+    echo "TRACE_START_RC=$?" >> real-candidate-api35-trace-status.txt
+  fi
+}
+api35_trace_stop() {
+  [[ "$api35_trace_requested" == true ]] || return 0
+  api35_trace_requested=false
+  local reason="$1" rc=0
+  printf 'STOP_REASON=%s STOP_HOST_UTC=%s\n' "$reason" "$(date -u +%FT%T.%NZ)" >> real-candidate-api35-trace-status.txt
+  timeout --kill-after=2s 15s adb shell atrace --async_stop > real-candidate-api35-gfx.atrace 2> real-candidate-api35-gfx.stderr || rc=$?
+  printf 'TRACE_STOP_RC=%s\n' "$rc" >> real-candidate-api35-trace-status.txt
+  {
+    timeout --kill-after=1s 3s adb shell cat /proc/uptime || echo GUEST_UPTIME_UNAVAILABLE
+    timeout --kill-after=1s 5s adb shell dumpsys SurfaceFlinger --list || echo LAYER_LIST_UNAVAILABLE
+  } >> real-candidate-api35-trace-status.txt 2>&1
+  timeout --kill-after=1s 8s adb shell dumpsys SurfaceFlinger > real-candidate-api35-surfaceflinger.txt 2> real-candidate-api35-surfaceflinger.stderr || true
+}
 # Bounded supplemental diagnostics, never a substitute for PixelCopy or a
 # lifecycle PASS. Keep host and guest observations separately labelled.
 memory_snapshot() {
@@ -50,6 +80,7 @@ memory_snapshot() {
 }
 collect() {
   local rc="$1"
+  api35_trace_stop "lifecycle-exit-$rc" || true
   # Snapshot the observed emulator process before any ADB collection or
   # runner cleanup; the supervisor records actual child exit independently.
   if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
@@ -90,6 +121,9 @@ wait_for_log() {
   for _ in $(seq 1 35); do
     local snapshot
     if snapshot="$(adb logcat -d)"; then
+      if [[ "$needle" == CTL-350 && "$api35_trace_requested" == true ]] && grep -Fq "VIS-499" <<<"$snapshot"; then
+        api35_trace_stop visibility-terminal-failure || true
+      fi
       if grep -Fq "$needle" <<<"$snapshot"; then
         echo "Ready: $label"
         return 0
@@ -221,6 +255,7 @@ if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; t
   api29_capture_pid=$!
   echo "API29_POST_INSTALL_BEGIN activity-start"
 fi
+api35_trace_start || true
 adb shell am start -W -n "$ACTIVITY"
 if [[ -n "$api29_capture_pid" ]]; then echo "API29_POST_INSTALL_END activity-start rc=0"; fi
 wait_for_log 'V61-110' 'packaged production rig-scale correction'
@@ -233,6 +268,7 @@ else
   wait_for_log 'V75-160' 'v75 semantic material ownership after V39'
 fi
 wait_for_log 'CTL-350' 'confirmed 3D activation after visible-frame probe'
+api35_trace_stop visible-activation || true
 wait_for_log 'V80-400' 'central production root/body/head owner binding'
 wait_for_log 'V80-410' 'central layered HOME presence'
 
