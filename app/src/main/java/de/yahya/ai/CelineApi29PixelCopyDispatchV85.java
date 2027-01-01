@@ -16,6 +16,12 @@ final class CelineApi29PixelCopyDispatchV85 {
             }, new ThreadPoolExecutor.AbortPolicy());
     private static final AtomicReference<Ticket> ACTIVE = new AtomicReference<>();
 
+    // Optional emulator snapshots only: leave a quiet interval after completion.
+    // Slow native readbacks must not be followed immediately by another full-size copy.
+    static long optionalCooldownMs(long elapsedMs) {
+        return Math.min(12000L, Math.max(320L, elapsedMs));
+    }
+
     static Ticket tryAcquire() {
         Ticket ticket = new Ticket();
         return ACTIVE.compareAndSet(null, ticket) ? ticket : null;

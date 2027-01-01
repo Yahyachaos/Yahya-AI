@@ -63,6 +63,16 @@ final class CelineVideoCallV45 {
         session.resumeIfNeeded();
     }
 
+    // Called on the UI thread by the optional Surface snapshot producer.
+    // Do not admit additional optional captures while the actual CALL entry
+    // is waiting for its required window cover or the overlay is being revealed.
+    static boolean isEntryTransitionPending(Activity activity) {
+        Session session;
+        synchronized (SESSIONS) { session = SESSIONS.get(activity); }
+        return session != null && session.callActive
+                && (session.overlay == null || session.transitionCover != null);
+    }
+
     static void onPaused(Activity activity) {
         Session s;
         synchronized (SESSIONS) { s = SESSIONS.get(activity); }
@@ -152,7 +162,9 @@ final class CelineVideoCallV45 {
             if (entry == null) return;
             entry.setText("📞  Mit Celin videochatten");
             entry.setOnClickListener(v -> {
+                traceCallInput("click active=" + callActive);
                 if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    traceCallInput("permission-required");
                     activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQ_CALL_MIC);
                     Toast.makeText(activity, "Bitte Mikrofon erlauben und danach den Videochat erneut starten.", Toast.LENGTH_LONG).show();
                     return;
@@ -161,9 +173,20 @@ final class CelineVideoCallV45 {
             });
         }
 
+        void traceCallInput(String detail) {
+            if (Celine3DView.usesSoftwareRenderThread()) {
+                android.util.Log.i("Celine3D", "CALL-INPUT " + detail
+                        + " at=" + SystemClock.elapsedRealtime());
+            }
+        }
+
         void startCall() {
-            if (callActive) return;
+            if (callActive) {
+                traceCallInput("already-active");
+                return;
+            }
             avatarStage = findAvatarStage(decor);
+            traceCallInput("stage-found=" + (avatarStage != null));
             if (avatarStage == null) {
                 Toast.makeText(activity, "Celines 3D-Ansicht ist noch nicht bereit.", Toast.LENGTH_SHORT).show();
                 return;
@@ -203,7 +226,9 @@ final class CelineVideoCallV45 {
             }
 
             try {
+                traceCallInput("window-copy request remaining=" + remaining);
                 PixelCopy.request(activity.getWindow(), source, bitmap, result -> {
+                    traceCallInput("window-copy callback result=" + result + " remaining=" + remaining);
                     if (!callActive) {
                         bitmap.recycle();
                         return;
@@ -220,7 +245,9 @@ final class CelineVideoCallV45 {
                         abortCallBeforeOverlay("PixelCopy failed result=" + result);
                     }
                 }, main);
+                traceCallInput("window-copy returned remaining=" + remaining);
             } catch (Throwable e) {
+                traceCallInput("window-copy exception=" + e.getClass().getSimpleName());
                 bitmap.recycle();
                 if (remaining > 1) {
                     main.postDelayed(() -> captureTransitionCover(remaining - 1), 90L);

@@ -8,6 +8,11 @@ public final class CelineSurfaceCopyAdmissionV85Test {
         System.out.println("PASS " + message);
     }
     public static void main(String[] args) throws Exception {
+        check(CelineApi29PixelCopyDispatchV85.optionalCooldownMs(0) == 320, "fast optional copy retains minimum quiet interval");
+        check(CelineApi29PixelCopyDispatchV85.optionalCooldownMs(320) == 320, "minimum boundary");
+        check(CelineApi29PixelCopyDispatchV85.optionalCooldownMs(10697) == 10697, "observed slow copy receives matching quiet interval");
+        check(CelineApi29PixelCopyDispatchV85.optionalCooldownMs(Long.MAX_VALUE) == 12000, "optional cooldown bounded");
+        check(CelineApi29PixelCopyDispatchV85.optionalCooldownMs(-1) == 320, "invalid elapsed value cannot remove quiet interval");
         CelineApi29PixelCopyDispatchV85.Ticket first = CelineApi29PixelCopyDispatchV85.tryAcquire();
         check(first != null, "initial visibility copy admitted");
         check(CelineApi29PixelCopyDispatchV85.tryAcquire() == null, "competing snapshot rejected");

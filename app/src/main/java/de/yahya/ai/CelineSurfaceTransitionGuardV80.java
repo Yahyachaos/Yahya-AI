@@ -68,6 +68,7 @@ final class CelineSurfaceTransitionGuardV80 {
         int lastWidth;
         int lastHeight;
         long transitionStartedAt;
+        long optionalSnapshotNotBefore;
         volatile long transitionGeneration;
 
         boolean generationCurrent(long generation) {
@@ -125,6 +126,11 @@ final class CelineSurfaceTransitionGuardV80 {
         void captureSurfaceFrame() {
             if (!view.hasInitialVisibilityConfirmation() || snapshotInFlight || cover != null
                     || surfaceHeldInvisible || !surface.isAttachedToWindow()) return;
+            final boolean emulator = Celine3DView.usesSoftwareRenderThread();
+            // The real entry click takes priority over new optional work. An already
+            // admitted native copy still owns its ticket and bitmap until completion.
+            if (emulator && (SystemClock.elapsedRealtime() < optionalSnapshotNotBefore
+                    || CelineVideoCallV45.isEntryTransitionPending(activity))) return;
             int width = surface.getWidth();
             int height = surface.getHeight();
             if (width <= 1 || height <= 1) return;
@@ -140,11 +146,22 @@ final class CelineSurfaceTransitionGuardV80 {
             final boolean call = CelineCallUpperBodyPresenceV55.isCallStage(view);
             if (frame == null) { bitmap.recycle(); return; }
             snapshotInFlight = true;
+            final long requestAt = SystemClock.elapsedRealtime();
             try {
                 if (!view.requestCurrentSurfaceCopy(frame, bitmap, main, "periodic",
-                        SystemClock.elapsedRealtime(), Long.MAX_VALUE,
+                        requestAt, Long.MAX_VALUE,
                         () -> generationCurrent(generation), result -> {
                     snapshotInFlight = false;
+                    if (emulator && generationCurrent(generation)) {
+                        long now = SystemClock.elapsedRealtime();
+                        long cooldown = CelineApi29PixelCopyDispatchV85.optionalCooldownMs(now - requestAt);
+                        optionalSnapshotNotBefore = now + cooldown;
+                        if (cooldown > SNAPSHOT_INTERVAL_MS) {
+                            android.util.Log.i("Celine3D", "VIS-OPTIONAL-PACE elapsedMs="
+                                    + (now - requestAt) + " cooldownMs=" + cooldown
+                                    + " transitionGeneration=" + generation);
+                        }
+                    }
                     if (!frameCurrent(generation, frame, call) || cover != null || surfaceHeldInvisible
                             || result != PixelCopy.SUCCESS || bitmap.isRecycled()
                             || !hasVisibleCelinePixels(bitmap)) {
@@ -200,6 +217,7 @@ final class CelineSurfaceTransitionGuardV80 {
         @Override public void onViewAttachedToWindow(View v) {
             if (!installed) return;
             ++transitionGeneration;
+            optionalSnapshotNotBefore = 0L;
             main.removeCallbacks(snapshotLoop);
             if (surfaceHeldInvisible) {
                 releaseReplacementSurfaceAfterRetirement(RETIRED_SURFACE_UI_FRAMES);
