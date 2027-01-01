@@ -108,7 +108,7 @@ public final class Celine3DView extends FrameLayout {
     // A 4 s inter-frame breathing interval is below the measured 4.95 s
     // saturated GPU fence, letting system UI/accessibility service requests
     // run between submissions; it is NOT proof of an emulator/functional PASS.
-    private static final long SOFTWARE_EMULATOR_FRAME_GAP_MS = 4000L;
+    private static final long SOFTWARE_EMULATOR_FRAME_GAP_MS = CelineStartupPacingV85.NORMAL_GAP_MS;
     private final Choreographer choreographer;
     // The ranchu/goldfish renderer can block for nearly 5 seconds inside one
     // native frame. A delayed UI Choreographer callback still blocks input once
@@ -133,6 +133,9 @@ public final class Celine3DView extends FrameLayout {
     private CelineFrameReadinessV85.Frame softwareCameraProofEpoch;
     private int softwareCameraGuardRenderables;
     private int softwareFrameTraceCount;
+    private final CelineStartupPacingV85 softwareStartupPacing = new CelineStartupPacingV85();
+    // Visibility is distinct from a submitted frame. Only a fresh successful PixelCopy sets this.
+    private volatile CelineFrameReadinessV85.Frame softwareVisibleFrame;
     private final CelineNativeFrameTransactionV85 softwareNativeFrame =
             new CelineNativeFrameTransactionV85();
     private volatile Engine engine;
@@ -240,6 +243,7 @@ public final class Celine3DView extends FrameLayout {
 
     private void renderSoftwareFrame(final int serial) {
         if (!running || softwareRemovalRequested || serial != softwareRenderSerial) return;
+        long nextGapMs = SOFTWARE_EMULATOR_FRAME_GAP_MS;
         try {
             if (softwareWindowFocused && softwareSurfaceValid && swapChain != null) {
                 final int surfaceSerial = softwareSurfaceSerial;
@@ -259,7 +263,18 @@ public final class Celine3DView extends FrameLayout {
                 if (!softwareFrameCurrent(serial, surfaceSerial, frameChain)) return;
                 // Enter before the native call: even a throwing beginFrame is uncertain.
                 softwareNativeFrame.enterFrame(frameChain, surfaceSerial, serial);
-                if (renderer.beginFrame(frameChain, frameNanos)) {
+                final long beginStarted = SystemClock.elapsedRealtime();
+                final boolean accepted = renderer.beginFrame(frameChain, frameNanos);
+                final long beginReturned = SystemClock.elapsedRealtime();
+                if (trace) {
+                    try {
+                        android.util.Log.i("Celine3D", "REN-SW-BEGIN attempt=" + attempt
+                                + " prepareMs=" + (beginStarted - started)
+                                + " beginMs=" + (beginReturned - beginStarted)
+                                + " accepted=" + accepted);
+                    } catch (RuntimeException ignored) { /* timing only */ }
+                }
+                if (accepted) {
                     final boolean eligibleAfterBegin = softwareFrameCurrent(serial, surfaceSerial, frameChain);
                     if (trace) traceSoftwareFrame(attempt, eligibleAfterBegin ? "begin" : "begin-retired", started, serial);
                     // A true beginFrame must be closed. The controller's voluntary
@@ -284,6 +299,15 @@ public final class Celine3DView extends FrameLayout {
                 } else {
                     softwareNativeFrame.closeFrame(frameChain, surfaceSerial, serial);
                     if (trace) traceSoftwareFrame(attempt, "begin-skipped", started, serial);
+                    // #1939: two API29 skips and one API35 skip each consumed a
+                    // full 4 s gap despite no frame submission. Only before the
+                    // first verified pixels of this generation, allow at most
+                    // two bounded 1 s follow-ups. Never accelerate submitted
+                    // frames, inactive focus, retired generations or faults.
+                    if (softwareWindowFocused && softwareFrameCurrent(serial, surfaceSerial, frameChain)) {
+                        nextGapMs = softwareStartupPacing.afterSkip(serial, surfaceSerial,
+                                ready != null && ready != softwareVisibleFrame);
+                    }
                 }
             }
         } catch (Throwable error) {
@@ -295,7 +319,7 @@ public final class Celine3DView extends FrameLayout {
             if (running && !softwareRemovalRequested && renderError == null && serial == softwareRenderSerial) {
                 softwareRenderHandler.postDelayed(
                         () -> renderSoftwareFrame(serial),
-                        SOFTWARE_EMULATOR_FRAME_GAP_MS);
+                        nextGapMs);
             }
         }
     }
@@ -1117,6 +1141,7 @@ public final class Celine3DView extends FrameLayout {
 
         private void finish(boolean visible, String reason) {
             if (!state.finish()) return;
+            if (SOFTWARE_EMULATOR && visible) softwareVisibleFrame = state.frame;
             handler.removeCallbacks(this);
             try {
                 Celine3DDiagnostics.record(appContext, visible ? "VIS-450" : "VIS-499",
