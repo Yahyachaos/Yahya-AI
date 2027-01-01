@@ -230,12 +230,14 @@ public final class CelineAvatarController implements SpeechAudioBus.Listener {
                 } else {
                     pending3D = null;
                     using3D = false;
-                    removeCandidate(host, candidate);
                     avatar.setVisibility(View.VISIBLE);
+                    avatar.bringToFront();
                     if (face != null) {
                         face.setVisibility(View.VISIBLE);
+                        face.bringToFront();
                         face.start();
                     }
+                    removeCandidate(host, candidate);
                     String failure = reason != null ? reason : "Kein bestätigter sichtbarer 3D-Frame";
                     Celine3DDiagnostics.record(context, "CTL-399", "3D-RENDERER FEHLER – 2D aktiv", failure);
                     refreshDiagnosticsBadge();
@@ -263,14 +265,17 @@ public final class CelineAvatarController implements SpeechAudioBus.Listener {
     }
 
     private static void removeCandidate(ViewGroup host, Celine3DView candidate) {
-        // Make the rejected SurfaceView non-visible before teardown; never hide the 2D fallback.
-        candidate.setVisibility(View.GONE);
-        try { candidate.stopRendering(); } catch (Throwable ignored) {}
-        try {
-            if (candidate.getParent() instanceof ViewGroup) {
-                ((ViewGroup) candidate.getParent()).removeView(candidate);
-            }
-        } catch (Throwable ignored) {}
+        // On the software owner, hiding/removing first destroys the Surface
+        // while beginFrame may still be in flight (#1935). Keep the 2D fallback
+        // in front and defer actual removal until native retirement confirms.
+        candidate.retireRejectedCandidate(() -> {
+            candidate.setVisibility(View.GONE);
+            try {
+                if (candidate.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) candidate.getParent()).removeView(candidate);
+                }
+            } catch (Throwable ignored) {}
+        });
     }
 
     public State getState() { return state; }
