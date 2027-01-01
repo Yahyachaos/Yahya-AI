@@ -21,6 +21,7 @@ import android.widget.FrameLayout;
 import com.google.android.filament.Box;
 import com.google.android.filament.Camera;
 import com.google.android.filament.Engine;
+import com.google.android.filament.Fence;
 import com.google.android.filament.EntityManager;
 import com.google.android.filament.IndirectLight;
 import com.google.android.filament.LightManager;
@@ -102,6 +103,9 @@ public final class Celine3DView extends FrameLayout {
     // the main looper breathing room after each completed Filament frame.
     private static final boolean SOFTWARE_EMULATOR =
             "ranchu".equals(Build.HARDWARE) || "goldfish".equals(Build.HARDWARE);
+    // API29 native trace #1951: endFrame preceded the first producer queue by 9.7 s.
+    // Avoid competing HWUI readback before the native commit command has returned.
+    private static final boolean SOFTWARE_PRODUCER_FENCE = SOFTWARE_EMULATOR && Build.VERSION.SDK_INT == 29;
     // Real v80->v83 Android #48: software ANGLE reports 31/55 GPU frames at
     // 4950 ms, 100% jank, and 12 null UiAutomator roots even though HOME
     // is visibly drawn. Avoid immediately re-queueing the next costly native
@@ -143,6 +147,20 @@ public final class Celine3DView extends FrameLayout {
     private final CelineNativeFrameTransactionV85 softwareNativeFrame =
             new CelineNativeFrameTransactionV85();
     private volatile Engine engine;
+    private final CelineProducerFenceV85<Fence> producerFence = new CelineProducerFenceV85<>();
+    private final CelineProducerFenceV85.Driver<Fence> producerDriver =
+            new CelineProducerFenceV85.Driver<Fence>() {
+        @Override public Fence insert() { return engine.createFence(); }
+        @Override public void flush() { engine.flush(); }
+        @Override public CelineProducerFenceV85.Result poll(Fence fence) {
+            switch (fence.wait(Fence.Mode.DONT_FLUSH, 0L)) {
+                case CONDITION_SATISFIED: return CelineProducerFenceV85.Result.COMPLETE;
+                case TIMEOUT_EXPIRED: return CelineProducerFenceV85.Result.WAITING;
+                default: return CelineProducerFenceV85.Result.ERROR;
+            }
+        }
+        @Override public void destroy(Fence fence) { engine.destroyFence(fence); }
+    };
     private volatile Renderer renderer;
     private volatile Scene scene;
     private volatile com.google.android.filament.View filamentView;
@@ -292,6 +310,7 @@ public final class Celine3DView extends FrameLayout {
                     if (trace) traceSoftwareFrame(attempt, "submitted-not-presented", started, serial);
                     if (eligibleAfterBegin && softwareFrameCurrent(serial, surfaceSerial, frameChain)) {
                         publishCompletedFrame(ready);
+                        armSoftwareProducerFence(ready);
                         publishSoftwareCameraProof(ready, cameraProof);
                         if (!firstFrameLogged) {
                             firstFrameLogged = true;
@@ -947,6 +966,7 @@ public final class Celine3DView extends FrameLayout {
     private void destroySwapChain() {
         try {
             if (SOFTWARE_EMULATOR) softwareNativeFrame.requireIdle();
+            if (SOFTWARE_PRODUCER_FENCE) producerFence.retire(producerDriver);
             if (swapChain != null) {
                 if (SOFTWARE_EMULATOR) softwareNativeFrame.beginRetirementMutation();
                 engine.destroySwapChain(swapChain);
@@ -1107,6 +1127,44 @@ public final class Celine3DView extends FrameLayout {
                 "surfaceGeneration=" + frame.surface + " renderGeneration=" + frame.render);
     }
 
+    // Filament 1.72 FFence is a CPU command-stream signal, not a GPU fence.
+    // Insert after endFrame (which enqueues commit), flush without waiting and
+    // poll only on the owner. Never move the original visibility deadline.
+    private void armSoftwareProducerFence(CelineFrameReadinessV85.Frame frame) {
+        if (!SOFTWARE_PRODUCER_FENCE || frame == null || presentedFrame != frame
+                || !frameEpochCurrent(frame)) return;
+        if (producerFence.arm(frame, producerDriver)) {
+            if (!softwareRenderHandler.post(() -> pollSoftwareProducerFence(frame))) {
+                producerFence.retire(producerDriver);
+                throw new IllegalStateException("Producer fence poll rejected");
+            }
+        }
+    }
+
+    private void pollSoftwareProducerFence(CelineFrameReadinessV85.Frame frame) {
+        if (!producerFence.awaiting(frame)) return;
+        try {
+            softwareNativeFrame.requireIdle();
+            boolean current = !softwareRemovalRequested && presentedFrame == frame && frameEpochCurrent(frame);
+            if (producerFence.poll(frame, current, producerDriver)) {
+                if (!softwareRenderHandler.postDelayed(() -> pollSoftwareProducerFence(frame), 100L)) {
+                    producerFence.retire(producerDriver);
+                    throw new IllegalStateException("Producer fence follow-up rejected");
+                }
+            } else if (current && producerFence.canCopy(frame)) {
+                android.util.Log.i("Celine3D", "VIS-PRODUCER commandStreamPastCommit=true surface="
+                        + frame.surface + " render=" + frame.render
+                        + " at=" + SystemClock.elapsedRealtime() + " composedDisplayVerified=false");
+            }
+        } catch (Throwable error) {
+            recordSoftwareRetirementFailure(error);
+        }
+    }
+
+    private boolean producerCopyAdmitted(CelineFrameReadinessV85.Frame frame) {
+        return !SOFTWARE_PRODUCER_FENCE || producerFence.canCopy(frame);
+    }
+
     // UI transition guard uses the same generation identity as visibility probes.
     CelineFrameReadinessV85.Frame currentReadyFrame() {
         CelineFrameReadinessV85.Frame frame = presentedFrame;
@@ -1186,7 +1244,7 @@ public final class Celine3DView extends FrameLayout {
                     finish(false, "surface/room generation changed");
                     return;
                 }
-                if (!inFlight) {
+                if (!inFlight && producerCopyAdmitted(state.frame)) {
                     if (!state.takeSample(now)) {
                         finish(false, "pixel attempts exhausted");
                         return;
@@ -1262,8 +1320,8 @@ public final class Celine3DView extends FrameLayout {
                                       Handler handler, String purpose, long requestAt, long deadline,
                                       BooleanSupplier stillWanted,
                                       PixelCopy.OnPixelCopyFinishedListener copied) {
-        if (expected == null || currentReadyFrame() != expected || !stillWanted.getAsBoolean()
-                || SystemClock.elapsedRealtime() >= deadline) return false;
+        if (expected == null || currentReadyFrame() != expected || !producerCopyAdmitted(expected)
+                || !stillWanted.getAsBoolean() || SystemClock.elapsedRealtime() >= deadline) return false;
         final Surface source;
         try {
             source = surfaceView.getHolder().getSurface();
@@ -1289,7 +1347,7 @@ public final class Celine3DView extends FrameLayout {
                 // Capture View-owned values on UI above. The off-caller request
                 // checks only volatile epoch/renderer state, never View or JNI scene state.
                 if (!stillWanted.getAsBoolean() || SystemClock.elapsedRealtime() >= deadline
-                        || presentedFrame != expected || expected.surface != softwareSurfaceSerial
+                        || !producerCopyAdmitted(expected) || presentedFrame != expected || expected.surface != softwareSurfaceSerial
                         || expected.render != softwareRenderSerial || appliedSurfaceSerial != expected.surface
                         || !running || softwareRemovalRequested || renderError != null
                         || (SOFTWARE_EMULATOR && !softwareSurfaceValid) || !source.isValid()) {
@@ -1426,6 +1484,7 @@ public final class Celine3DView extends FrameLayout {
                 // A flush cannot prove that a throwing begin/render/end closed a frame.
                 // Quarantine the owner/chain instead of a blind retry or UI wait.
                 softwareNativeFrame.beginRetirementMutation();
+                if (SOFTWARE_PRODUCER_FENCE) producerFence.retire(producerDriver);
                 if (swapChain != null) {
                     engine.destroySwapChain(swapChain);
                     swapChain = null;
