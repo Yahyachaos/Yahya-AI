@@ -10,53 +10,62 @@ MEASURED_V85_SHA="f54ce849fae239e2a4c6343508f5facb18c6a14c5e6ae6a88e05a913a0e57b
 
 api29_capture_pid=
 guest_trace_requested=false
-# One bounded guest graphics trace: API29 covers the actual CALL tap through its
-# first hierarchy failure (or success); API35 keeps its startup/readiness window.
+guest_trace_stop_failed=false
+# API29 HOME and CALL have separately archived, non-overlapping trace windows.
+# HOME stops at visibility verdict; CALL is traced only if HOME succeeds. API35 retains startup.
 # Host timestamps are observational only, not a guest-frame or pixel assertion.
 guest_trace_note() {
-  printf '%s HOST_UTC=%s\n' "$1" "$(date -u +%FT%T.%NZ)" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
+  printf '%s HOST_UTC=%s\n' "$1" "$(date -u +%FT%T.%NZ)" >> "${guest_trace_base}-trace-status.txt"
 }
 # Diagnostic only: do not infer presentation from endFrame or relax any gate.
 guest_trace_start() {
   [[ "$EXPECT_MEASURED_V85" == true && ( "${EXPECTED_EMULATOR_API:-}" == 29 || "${EXPECTED_EMULATOR_API:-}" == 35 ) ]] || return 0
+  [[ "$guest_trace_requested" == false && "$guest_trace_stop_failed" == false ]] || return 1
+  local window="${1:-STARTUP}"
+  guest_trace_base="real-candidate-api${EXPECTED_EMULATOR_API}"
+  if [[ "$EXPECTED_EMULATOR_API" == 29 && "$window" == HOME ]]; then
+    mkdir -p real-candidate-api29-home-trace || return 1
+    guest_trace_base="real-candidate-api29-home-trace/home"
+  fi
   {
     printf 'START_HOST_UTC=%s\n' "$(date -u +%FT%T.%NZ)"
     timeout --kill-after=1s 3s adb shell cat /proc/uptime || echo GUEST_UPTIME_UNAVAILABLE
     timeout --kill-after=1s 5s adb shell atrace --list_categories || echo TRACE_CATEGORIES_UNAVAILABLE
-  } > "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt" 2>&1
+  } > "${guest_trace_base}-trace-status.txt" 2>&1
   local -a trace_categories=(gfx view)
   local category
   if [[ "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
-    printf '%s\n' TRACE_WINDOW=CALL >> "real-candidate-api29-trace-status.txt"
+    printf 'TRACE_WINDOW=%s\n' "$window" >> "${guest_trace_base}-trace-status.txt"
     for category in input wm; do
-      if grep -Eq "^[[:space:]]*${category}[[:space:]]+-" real-candidate-api29-trace-status.txt; then
+      if grep -Eq "^[[:space:]]*${category}[[:space:]]+-" "${guest_trace_base}-trace-status.txt"; then
         trace_categories+=("$category")
       else
-        printf 'TRACE_CATEGORY_UNAVAILABLE=%s\n' "$category" >> real-candidate-api29-trace-status.txt
+        printf 'TRACE_CATEGORY_UNAVAILABLE=%s\n' "$category" >> "${guest_trace_base}-trace-status.txt"
       fi
     done
   fi
-  printf 'TRACE_CATEGORIES=%s\n' "${trace_categories[*]}" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
+  printf 'TRACE_CATEGORIES=%s\n' "${trace_categories[*]}" >> "${guest_trace_base}-trace-status.txt"
   guest_trace_requested=true
-  if timeout --kill-after=1s 8s adb shell atrace --async_start -b 8192 "${trace_categories[@]}" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt" 2>&1; then
-    echo TRACE_START_RC=0 >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
+  if timeout --kill-after=1s 8s adb shell atrace --async_start -b 8192 "${trace_categories[@]}" >> "${guest_trace_base}-trace-status.txt" 2>&1; then
+    echo TRACE_START_RC=0 >> "${guest_trace_base}-trace-status.txt"
   else
-    echo "TRACE_START_RC=$?" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
+    echo "TRACE_START_RC=$?" >> "${guest_trace_base}-trace-status.txt"
   fi
 }
 guest_trace_stop() {
   [[ "$guest_trace_requested" == true ]] || return 0
   guest_trace_requested=false
   local reason="$1" rc=0
-  printf 'STOP_REASON=%s STOP_HOST_UTC=%s\n' "$reason" "$(date -u +%FT%T.%NZ)" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
-  timeout --kill-after=2s 15s adb shell atrace --async_stop > "real-candidate-api${EXPECTED_EMULATOR_API}-gfx.atrace" 2> "real-candidate-api${EXPECTED_EMULATOR_API}-gfx.stderr" || rc=$?
-  printf 'TRACE_STOP_RC=%s\n' "$rc" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
+  printf 'STOP_REASON=%s STOP_HOST_UTC=%s\n' "$reason" "$(date -u +%FT%T.%NZ)" >> "${guest_trace_base}-trace-status.txt"
+  timeout --kill-after=2s 15s adb shell atrace --async_stop > "${guest_trace_base}-gfx.atrace" 2> "${guest_trace_base}-gfx.stderr" || rc=$?
+  printf 'TRACE_STOP_RC=%s\n' "$rc" >> "${guest_trace_base}-trace-status.txt"
+  if (( rc != 0 )); then guest_trace_stop_failed=true; fi
   if [[ "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then guest_trace_note TRACE_ASYNC_STOP_RETURN || true; fi
   {
     timeout --kill-after=1s 3s adb shell cat /proc/uptime || echo GUEST_UPTIME_UNAVAILABLE
     timeout --kill-after=1s 5s adb shell dumpsys SurfaceFlinger --list || echo LAYER_LIST_UNAVAILABLE
-  } >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt" 2>&1
-  timeout --kill-after=1s 8s adb shell dumpsys SurfaceFlinger > "real-candidate-api${EXPECTED_EMULATOR_API}-surfaceflinger.txt" 2> "real-candidate-api${EXPECTED_EMULATOR_API}-surfaceflinger.stderr" || true
+  } >> "${guest_trace_base}-trace-status.txt" 2>&1
+  timeout --kill-after=1s 8s adb shell dumpsys SurfaceFlinger > "${guest_trace_base}-surfaceflinger.txt" 2> "${guest_trace_base}-surfaceflinger.stderr" || true
   if [[ "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then guest_trace_note TRACE_POST_STOP_DIAGNOSTICS_END || true; fi
 }
 # Bounded supplemental diagnostics, never a substitute for PixelCopy or a
@@ -325,7 +334,11 @@ if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; t
   api29_capture_pid=$!
   echo "API29_POST_INSTALL_BEGIN activity-start"
 fi
-if [[ "${EXPECTED_EMULATOR_API:-}" != 29 ]]; then guest_trace_start || true; fi
+if [[ "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+  guest_trace_start HOME || true
+else
+  guest_trace_start STARTUP || true
+fi
 adb shell am start -W -n "$ACTIVITY"
 if [[ -n "$api29_capture_pid" ]]; then echo "API29_POST_INSTALL_END activity-start rc=0"; fi
 wait_for_log 'V61-110' 'packaged production rig-scale correction'
@@ -423,8 +436,7 @@ stage_ready_count() {
 }
 CALL_READY_BEFORE="$(stage_ready_count CALL)" || fail "CALL readiness baseline unavailable"
 if [[ "$EXPECT_MEASURED_V85" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
-  guest_trace_start || true
-  guest_trace_note CALL_TAP_BEGIN || true
+  if guest_trace_start CALL; then guest_trace_note CALL_TAP_BEGIN || true; fi
 fi
 adb shell input tap "$TAP_X" "$TAP_Y"
 if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then

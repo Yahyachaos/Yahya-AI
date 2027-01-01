@@ -60,6 +60,43 @@ set_zoom() {
   fail "runtime did not consume zoom marker requested=$requested expected=$expected"
 }
 
+capture_fresh_call_viewport() {
+  local remote="$1" name="$2" prefix rc=0 pull_rc=0 cleanup_rc=0
+  mkdir -p real-candidate-zoom-diagnostics || fail "CALL viewport diagnostics directory unavailable"
+  prefix="real-candidate-zoom-diagnostics/${name%.png}"
+  # Android uiautomator can exit zero with a null root and no file. Keep its actual
+  # output and remote file status; never pull or accept missing/stale hierarchy data.
+  timeout 15s adb shell "uiautomator dump '$remote'; dump_rc=\$?; test -s '$remote'; file_rc=\$?; printf 'DUMP_RC=%s FILE_RC=%s\\n' \"\$dump_rc\" \"\$file_rc\"; test \"\$dump_rc\" -eq 0 && test \"\$file_rc\" -eq 0" > "${prefix}.dump.stdout" 2> "${prefix}.dump.stderr" || rc=$?
+  printf 'SHELL_RC=%s\n' "$rc" > "${prefix}.status"
+  if (( rc == 0 )) && grep -Fxq "DUMP_RC=0 FILE_RC=0" "${prefix}.dump.stdout" && ! grep -Fiq "null root" "${prefix}.dump.stdout" "${prefix}.dump.stderr"; then
+    timeout 12s adb pull "$remote" "$name.xml" > "${prefix}.pull.stdout" 2> "${prefix}.pull.stderr" || pull_rc=$?
+  else
+    pull_rc=125
+    echo PULL_SKIPPED=invalid_dump >> "${prefix}.status"
+  fi
+  printf 'PULL_RC=%s\n' "$pull_rc" >> "${prefix}.status"
+  if (( rc != 0 || pull_rc != 0 )) || [[ ! -s "$name.xml" ]]; then
+    # Failure-window snapshots only. No retry, synthetic XML, input, or camera change.
+    local service diag_rc
+    for service in window activity accessibility; do
+      diag_rc=0
+      timeout --kill-after=1s 5s adb shell dumpsys "$service" > "${prefix}.${service}.stdout" 2> "${prefix}.${service}.stderr" || diag_rc=$?
+      printf '%s_RC=%s\n' "$service" "$diag_rc" >> "${prefix}.status"
+    done
+    diag_rc=0
+    timeout --kill-after=1s 5s adb shell pidof "$PACKAGE" > "${prefix}.pid.stdout" 2> "${prefix}.pid.stderr" || diag_rc=$?
+    printf 'PID_RC=%s\n' "$diag_rc" >> "${prefix}.status"
+    timeout 12s adb shell rm -f "$remote" > "${prefix}.cleanup.stdout" 2> "${prefix}.cleanup.stderr" || cleanup_rc=$?
+    printf 'CLEANUP_RC=%s\n' "$cleanup_rc" >> "${prefix}.status"
+    rm -f "$name.xml"
+    cat "${prefix}.status" "${prefix}.dump.stdout" "${prefix}.dump.stderr" >&2
+    fail "fresh CALL viewport unavailable; hierarchy diagnostics archived"
+  fi
+  timeout 12s adb shell rm -f "$remote" > "${prefix}.cleanup.stdout" 2> "${prefix}.cleanup.stderr" || cleanup_rc=$?
+  printf 'CLEANUP_RC=%s\n' "$cleanup_rc" >> "${prefix}.status"
+  (( cleanup_rc == 0 )) || fail "CALL viewport cleanup failed"
+}
+
 capture_zoom() {
   local value="$1"
   local name="$2"
@@ -70,10 +107,7 @@ capture_zoom() {
     before_line="$(tail -n1 real-candidate-camera-v85-frames.txt)" || fail "missing pre-capture camera state"
     remote="/sdcard/celine-zoom-$(python3 -c 'import uuid; print(uuid.uuid4().hex)').xml"
     rm -f "$name.xml" "$name.stage"
-    timeout 15s adb shell uiautomator dump "$remote" >/dev/null || fail "fresh CALL viewport dump failed"
-    timeout 12s adb pull "$remote" "$name.xml" >/dev/null || fail "fresh CALL viewport pull failed"
-    timeout 12s adb shell rm -f "$remote" || fail "CALL viewport cleanup failed"
-    test -s "$name.xml" || fail "missing CALL viewport evidence"
+    capture_fresh_call_viewport "$remote" "$name"
   fi
   rm -f "$name"
   adb exec-out screencap -p > "$name"
