@@ -10,7 +10,12 @@ MEASURED_V85_SHA="f54ce849fae239e2a4c6343508f5facb18c6a14c5e6ae6a88e05a913a0e57b
 
 api29_capture_pid=
 guest_trace_requested=false
-# One bounded guest graphics trace around the existing startup/readiness window.
+# One bounded guest graphics trace: API29 extends through the original HOME capture;
+# API35 keeps the existing startup/readiness window.
+# Host timestamps are observational only, not a guest-frame or pixel assertion.
+guest_trace_note() {
+  printf '%s HOST_UTC=%s\n' "$1" "$(date -u +%FT%T.%NZ)" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
+}
 # Diagnostic only: do not infer presentation from endFrame or relax any gate.
 guest_trace_start() {
   [[ "$EXPECT_MEASURED_V85" == true && ( "${EXPECTED_EMULATOR_API:-}" == 29 || "${EXPECTED_EMULATOR_API:-}" == 35 ) ]] || return 0
@@ -33,11 +38,13 @@ guest_trace_stop() {
   printf 'STOP_REASON=%s STOP_HOST_UTC=%s\n' "$reason" "$(date -u +%FT%T.%NZ)" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
   timeout --kill-after=2s 15s adb shell atrace --async_stop > "real-candidate-api${EXPECTED_EMULATOR_API}-gfx.atrace" 2> "real-candidate-api${EXPECTED_EMULATOR_API}-gfx.stderr" || rc=$?
   printf 'TRACE_STOP_RC=%s\n' "$rc" >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt"
+  if [[ "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then guest_trace_note TRACE_ASYNC_STOP_RETURN || true; fi
   {
     timeout --kill-after=1s 3s adb shell cat /proc/uptime || echo GUEST_UPTIME_UNAVAILABLE
     timeout --kill-after=1s 5s adb shell dumpsys SurfaceFlinger --list || echo LAYER_LIST_UNAVAILABLE
   } >> "real-candidate-api${EXPECTED_EMULATOR_API}-trace-status.txt" 2>&1
   timeout --kill-after=1s 8s adb shell dumpsys SurfaceFlinger > "real-candidate-api${EXPECTED_EMULATOR_API}-surfaceflinger.txt" 2> "real-candidate-api${EXPECTED_EMULATOR_API}-surfaceflinger.stderr" || true
+  if [[ "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then guest_trace_note TRACE_POST_STOP_DIAGNOSTICS_END || true; fi
 }
 # Bounded supplemental diagnostics, never a substitute for PixelCopy or a
 # lifecycle PASS. Keep host and guest observations separately labelled.
@@ -268,7 +275,11 @@ else
   wait_for_log 'V75-160' 'v75 semantic material ownership after V39'
 fi
 wait_for_log 'CTL-350' 'confirmed 3D activation after visible-frame probe'
-guest_trace_stop visible-activation || true
+if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+  guest_trace_note ACTIVATION_OBSERVED || true
+else
+  guest_trace_stop visible-activation || true
+fi
 wait_for_log 'V80-400' 'central production root/body/head owner binding'
 wait_for_log 'V80-410' 'central layered HOME presence'
 
@@ -281,7 +292,21 @@ sleep 2
 PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' || true)"
 [[ -n "$PID" ]] || fail "process died before HOME proof"
 
-adb exec-out screencap -p > real-candidate-home.png || fail "HOME screenshot failed"
+if [[ "$guest_trace_requested" == true && "${EXPECTED_EMULATOR_API:-}" == 29 ]]; then
+  # No extra guest command or artificial wait before this original screenshot.
+  # The moved trace-stop/dumpsys overhead is timestamped separately afterward.
+  guest_trace_note HOME_CAPTURE_BEGIN || true
+  if adb exec-out screencap -p > real-candidate-home.png; then
+    guest_trace_note HOME_CAPTURE_END_RC=0 || true
+  else
+    home_capture_rc=$?
+    guest_trace_note "HOME_CAPTURE_END_RC=$home_capture_rc" || true
+    fail "HOME screenshot failed"
+  fi
+  guest_trace_stop first-home-capture || true
+else
+  adb exec-out screencap -p > real-candidate-home.png || fail "HOME screenshot failed"
+fi
 dump_ui_with_retry /sdcard/celine-real-home.xml real-candidate-home.xml HOME
 
 grep -q 'Celin 3D Ansicht' real-candidate-home.xml || fail "HOME 3D stage missing"
