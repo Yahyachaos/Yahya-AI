@@ -10,7 +10,54 @@ if [[ "$V85_PROOF" == true ]]; then
   v85_zoom_request() { v85_camera_request "$@" && [[ "$V85_FRAME_STATE" == *"measured=true"* ]]; }
 fi
 
+second_trace_attempted=false
+second_trace_dir=real-candidate-zoom-diagnostics/second-call-trace
+second_trace_stop() {
+  [[ "$second_trace_attempted" == true ]] || return 0
+  second_trace_attempted=false
+  local reason="$1" rc=0
+  printf 'STOP_REASON=%s STOP_HOST_UTC=%s\n' "$reason" "$(date -u +%FT%T.%NZ)" >> "$second_trace_dir/status.txt" || true
+  timeout --kill-after=2s 15s adb shell atrace --async_stop > "$second_trace_dir/window.atrace" 2> "$second_trace_dir/stop.stderr" || rc=$?
+  printf 'TRACE_STOP_RC=%s\n' "$rc" >> "$second_trace_dir/status.txt" || true
+  timeout --kill-after=1s 3s adb shell cat /proc/uptime >> "$second_trace_dir/status.txt" 2>&1 || true
+  return 0
+}
+second_trace_start() {
+  [[ "$V85_PROOF" == true && "${EXPECTED_EMULATOR_API:-}" == 35 ]] || return 0
+  mkdir -p "$second_trace_dir" || return 0
+  # Do not stop or replace a startup trace whose termination was not proved.
+  if ! grep -Fxq 'TRACE_STOP_RC=0' real-candidate-api35-trace-status.txt; then
+    echo TRACE_START_SKIPPED=prior_stop_unverified > "$second_trace_dir/status.txt"
+    return 0
+  fi
+  local rc=0 category
+  local -a categories=()
+  printf 'TRACE_WINDOW=SECOND_CALL_ENTRY START_HOST_UTC=%s\n' "$(date -u +%FT%T.%NZ)" > "$second_trace_dir/status.txt"
+  timeout --kill-after=1s 3s adb shell cat /proc/uptime >> "$second_trace_dir/status.txt" 2>&1 || true
+  timeout --kill-after=1s 5s adb shell atrace --list_categories > "$second_trace_dir/categories.txt" 2> "$second_trace_dir/categories.stderr" || rc=$?
+  if (( rc != 0 )); then
+    printf 'TRACE_START_SKIPPED=categories_unavailable RC=%s\n' "$rc" >> "$second_trace_dir/status.txt"
+    return 0
+  fi
+  for category in gfx view input wm am binder_driver; do
+    if grep -Eq "^[[:space:]]*${category}[[:space:]]+-" "$second_trace_dir/categories.txt"; then categories+=("$category"); fi
+  done
+  if (( ${#categories[@]} == 0 )); then
+    echo TRACE_START_SKIPPED=no_supported_categories >> "$second_trace_dir/status.txt"
+    return 0
+  fi
+  printf 'TRACE_CATEGORIES=%s\n' "${categories[*]}" >> "$second_trace_dir/status.txt"
+  second_trace_attempted=true
+  trap 'second_trace_stop EXIT || true' EXIT
+  rc=0
+  timeout --kill-after=1s 8s adb shell atrace --async_start -b 32768 "${categories[@]}" >> "$second_trace_dir/status.txt" 2>&1 || rc=$?
+  printf 'TRACE_START_RC=%s\n' "$rc" >> "$second_trace_dir/status.txt"
+  if (( rc != 0 )); then second_trace_stop START_FAILED; fi
+  return 0
+}
+
 fail() {
+  second_trace_stop PROOF_FAIL || true
   echo "ZOOM ERROR: $*" >&2
   if [[ "$V85_PROOF" == true ]]; then
     # Preserve the second-entry logs even when the new readiness check fails.
@@ -127,6 +174,13 @@ capture_fresh_call_viewport() {
   fi
   printf 'PULL_RC=%s\n' "$pull_rc" >> "${prefix}.status"
   if (( rc != 0 || pull_rc != 0 )) || [[ ! -s "$name.xml" ]]; then
+    # Capture the active accessibility state before the trace stop can delay the existing diagnostics.
+    if [[ "$second_trace_attempted" == true ]]; then
+      local immediate_rc=0
+      timeout --kill-after=1s 3s adb shell dumpsys accessibility > "$second_trace_dir/accessibility-at-dump-failure.txt" 2> "$second_trace_dir/accessibility-at-dump-failure.stderr" || immediate_rc=$?
+      printf 'IMMEDIATE_ACCESSIBILITY_RC=%s\n' "$immediate_rc" >> "$second_trace_dir/status.txt" || true
+      second_trace_stop DUMP_FAIL || true
+    fi
     # Failure-window snapshots only. No retry, synthetic XML, input, or camera change.
     local service diag_rc
     for service in window activity accessibility; do
@@ -218,12 +272,14 @@ else
 fi
 [[ -n "${CALL_X:-}" && -n "${CALL_Y:-}" ]] || fail "CALL entry coordinates missing"
 if [[ "$V85_PROOF" == true ]]; then
+  second_trace_start || true
   require_zoom_stage HOME "$ZOOM_HOME_TOKEN"
 fi
 adb shell input tap "$CALL_X" "$CALL_Y"
 if [[ "$V85_PROOF" == true ]]; then
   ZOOM_CALL_TOKEN="$(wait_zoom_stage CALL)" || fail "second CALL did not complete its own visibility/cover transition"
   fresh_zoom_stage_xml CALL "$ZOOM_CALL_TOKEN" real-candidate-zoom-call
+  second_trace_stop XML_OK || true
   v85_zoom_request CALL observe 0.7 || fail "actual software default CALL framing unavailable"
   require_zoom_camera_generation "$ZOOM_CALL_TOKEN"
   require_zoom_stage CALL "$ZOOM_CALL_TOKEN"
