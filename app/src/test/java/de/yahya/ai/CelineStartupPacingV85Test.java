@@ -20,6 +20,24 @@ public final class CelineStartupPacingV85Test {
         check(p.afterSkip(2, 4, true) == 1000L);
         check(p.afterSkip(2, 4, true) == 1000L);
         check(p.afterSkip(2, 4, true) == 4000L);
+        check(!p.takeSurfaceWake(3, true));
+        p.waitingForSurface(3);
+        check(!p.takeSurfaceWake(2, true));
+        check(!p.takeSurfaceWake(4, true));
+        check(!p.takeSurfaceWake(3, false));
+        check(p.takeSurfaceWake(3, true));
+        check(!p.takeSurfaceWake(3, true));
+        p.nativeAttempt(3);
+        p.waitingForSurface(3);
+        check(!p.takeSurfaceWake(3, true));
+        p.waitingForSurface(5);
+        check(p.takeSurfaceWake(5, true));
+        p.waitingForSurface(7);
+        p.nativeAttempt(7);
+        check(!p.takeSurfaceWake(7, true));
+        p.waitingForSurface(9);
+        check(!p.takeSurfaceWake(7, true));
+        check(p.takeSurfaceWake(9, true));
         System.out.println("CelineStartupPacingV85Test PASS " + checks + "/" + checks);
     }
 }

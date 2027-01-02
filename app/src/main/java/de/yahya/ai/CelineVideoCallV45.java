@@ -332,6 +332,19 @@ final class CelineVideoCallV45 {
                     try { bitmap.recycle(); }
                     finally { if (ticket != null) ticket.callbackFinished(); }
                 }
+                // API29 #1972: ViewRoot's real Window surface was invalid,
+                // despite attached/laid-out/focused views. Request an actual
+                // root layout traversal, not another SurfaceView capture.
+                // Keep the existing attempt count/90ms interval and require
+                // a successful Window PixelCopy before installing any cover.
+                if (emulator && android.os.Build.VERSION.SDK_INT == 29 && remaining > 1
+                        && currentEntry(generation) && overlay == null
+                        && currentCoverSource(content, windowDecor)
+                        && "Window doesn't have a backing surface!".equals(invalidSource.getMessage())) {
+                    windowDecor.requestLayout();
+                    traceCallInput("root-window relayout requested generation=" + generation
+                            + " remaining=" + remaining + " surfaceRecoveryVerified=false");
+                }
                 retryTransitionCover(generation, remaining,
                         "PixelCopy validation: " + invalidSource.getMessage(), true);
             } catch (Throwable uncertain) {

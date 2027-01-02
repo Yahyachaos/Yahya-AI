@@ -158,6 +158,10 @@ public final class Celine3DView extends FrameLayout {
     private volatile long softwareSubmittedFrameSequence;
     private long lastOptionalCopySubmission = -1L;
     private final CelineStartupPacingV85 softwareStartupPacing = new CelineStartupPacingV85();
+    // Only a prepared synchronous stage reattach can wake an idle first tick.
+    private volatile int softwareStageAttachRender = -1;
+    // Owner-thread only; one pending frame callback, including replacement wake.
+    private Runnable softwarePendingFrame;
     // Visibility is distinct from a submitted frame. Only a fresh successful PixelCopy sets this.
     private volatile CelineFrameReadinessV85.Frame softwareVisibleFrame;
     // Owner-only diagnostic deduplication; never used as readiness evidence.
@@ -317,10 +321,46 @@ public final class Celine3DView extends FrameLayout {
         return true;
     }
 
+    // Replace, rather than add to, the idle 4s callback. Only the Filament
+    // owner can touch this callback slot. A stale queued callback is inert.
+    private void scheduleSoftwareFrame(final int serial, long delayMs) {
+        if (!running || softwareRemovalRequested || renderError != null
+                || serial != softwareRenderSerial) return;
+        if (softwarePendingFrame != null) softwareRenderHandler.removeCallbacks(softwarePendingFrame);
+        final Runnable task = new Runnable() {
+            @Override public void run() {
+                if (softwarePendingFrame != this) return;
+                softwarePendingFrame = null;
+                renderSoftwareFrame(serial);
+            }
+        };
+        softwarePendingFrame = task;
+        if (!softwareRenderHandler.postDelayed(task, delayMs)) {
+            softwarePendingFrame = null;
+            recordSoftwareRetirementFailure(new IllegalStateException("Owner rejected software frame scheduling"));
+        }
+    }
+
+    private void wakeStageAttachFrame(int surface) {
+        final int render = softwareRenderSerial;
+        if (render != softwareStageAttachRender || !softwareStartupPacing.takeSurfaceWake(render,
+                softwareWindowFocused && softwareFrameCurrent(render, surface, swapChain))) return;
+        android.util.Log.i("Celine3D", "REN-STAGE-WAKE render=" + render + " surface=" + surface
+                + " at=" + SystemClock.elapsedRealtime() + " replacesIdleTick=true");
+        scheduleSoftwareFrame(render, 0L);
+    }
+
     private void renderSoftwareFrame(final int serial) {
         if (!running || softwareRemovalRequested || serial != softwareRenderSerial) return;
         long nextGapMs = SOFTWARE_EMULATOR_FRAME_GAP_MS;
         try {
+            // #1972 API35: attach 42.078, viewport 42.165, first submission
+            // 46.092. No native attempt had occurred when the initial tick
+            // found the missing holder; it must not impose steady pacing.
+            if (serial == softwareStageAttachRender && softwareWindowFocused
+                    && !softwareFrameCurrent(serial, softwareSurfaceSerial, swapChain)) {
+                softwareStartupPacing.waitingForSurface(serial);
+            }
             if (softwareWindowFocused && softwareSurfaceValid && swapChain != null) {
                 final int surfaceSerial = softwareSurfaceSerial;
                 final SwapChain frameChain = swapChain;
@@ -346,6 +386,7 @@ public final class Celine3DView extends FrameLayout {
                     return;
                 }
                 // Enter before the native call: even a throwing beginFrame is uncertain.
+                softwareStartupPacing.nativeAttempt(serial);
                 softwareNativeFrame.enterFrame(frameChain, surfaceSerial, serial);
                 final long beginStarted = SystemClock.elapsedRealtime();
                 final boolean accepted = renderer.beginFrame(frameChain, frameNanos);
@@ -405,9 +446,7 @@ public final class Celine3DView extends FrameLayout {
                     "Filament Software-Renderthread FEHLER", error);
         } finally {
             if (running && !softwareRemovalRequested && renderError == null && serial == softwareRenderSerial) {
-                softwareRenderHandler.postDelayed(
-                        () -> renderSoftwareFrame(serial),
-                        nextGapMs);
+                scheduleSoftwareFrame(serial, nextGapMs);
             }
         }
     }
@@ -654,6 +693,7 @@ public final class Celine3DView extends FrameLayout {
                             resizeViewport(width, height);
                             if (width > 0 && height > 0 && swapChain != null && renderError == null) {
                                 appliedSurfaceSerial = serial;
+                                wakeStageAttachFrame(serial);
                             }
                         } catch (Throwable error) {
                             renderError = error;
@@ -1766,6 +1806,9 @@ public final class Celine3DView extends FrameLayout {
         }
         Celine3DDiagnostics.record(appContext, "REN-325",
                 "Celine3DView attached", getWidth() + "x" + getHeight());
+        if (SOFTWARE_EMULATOR && isStageReparenting() && !running) {
+            softwareStageAttachRender = softwareRenderSerial + 1;
+        }
         startRendering();
     }
 
