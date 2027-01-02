@@ -1090,16 +1090,19 @@ public final class Celine3DView extends FrameLayout {
                         + request.surface + " at=" + SystemClock.elapsedRealtime()
                         + " deadline=" + request.deadline + " copyIdle=true");
             }
-            destroySwapChain();
+            traceRetirementPhase(request, "destroySwapChain.begin");
+            destroySwapChain(request);
+            traceRetirementPhase(request, "destroySwapChain.end");
             if (renderError != null || !softwareRetirement.isCurrent(request)) return;
             if (engine == null) {
                 if (swapChain != null) throw new IllegalStateException("Surface chain without Engine");
                 acknowledgeSoftwareRetirement(request);
                 return;
             }
-            if (!retirementFence.arm(request, producerDriver)) {
-                throw new IllegalStateException("Missing retirement fence");
-            }
+            traceRetirementPhase(request, "retirementFence.arm.begin");
+            boolean armed = retirementFence.arm(request, producerDriver);
+            traceRetirementPhase(request, "retirementFence.arm.end armed=" + armed);
+            if (!armed) throw new IllegalStateException("Missing retirement fence");
             pollSoftwareRetirement(request);
         } catch (Throwable error) {
             recordSoftwareRetirementFailure(error);
@@ -1120,7 +1123,10 @@ public final class Celine3DView extends FrameLayout {
                     && (!softwareSurfaceValid || softwareSurfaceSerial != request.surface)) {
                 throw new IllegalStateException("Prepared Surface invalidated before fence acknowledgement");
             }
-            if (retirementFence.poll(request, true, producerDriver)) {
+            traceRetirementPhase(request, "retirementFence.poll.begin");
+            boolean waiting = retirementFence.poll(request, true, producerDriver);
+            traceRetirementPhase(request, "retirementFence.poll.end waiting=" + waiting);
+            if (waiting) {
                 if (!softwareRenderHandler.postDelayed(() -> pollSoftwareRetirement(request), 70L)) {
                     throw new IllegalStateException("Owner rejected retirement fence poll");
                 }
@@ -1156,13 +1162,32 @@ public final class Celine3DView extends FrameLayout {
         Celine3DDiagnostics.record(appContext, "REN-321", "SwapChain erstellt", "swapChain=" + (swapChain != null));
     }
 
-    private void destroySwapChain() {
+    // Owner-thread evidence for the #1970 stall: separate command enqueue,
+    // fence retirement, native destroy, flush, and acknowledgement polling.
+    // These are timestamps, never a readiness or GPU-presentation claim.
+    private void traceRetirementPhase(CelineSurfaceRetirementV85.Request request, String phase) {
+        if (request == null) return;
+        long now = SystemClock.elapsedRealtime();
+        android.util.Log.i("Celine3D", "REN-RETIRE phase=" + phase
+                + " surface=" + request.surface + " at=" + now
+                + " deadline=" + request.deadline + " remainingMs=" + (request.deadline - now));
+    }
+
+    private void destroySwapChain() { destroySwapChain(null); }
+
+    private void destroySwapChain(CelineSurfaceRetirementV85.Request request) {
         try {
             if (SOFTWARE_EMULATOR) softwareNativeFrame.requireIdle();
-            if (SOFTWARE_PRODUCER_FENCE) producerFence.retire(producerDriver);
+            if (SOFTWARE_PRODUCER_FENCE) {
+                traceRetirementPhase(request, "producerFence.retire.begin");
+                producerFence.retire(producerDriver);
+                traceRetirementPhase(request, "producerFence.retire.end");
+            }
             if (swapChain != null) {
                 if (SOFTWARE_EMULATOR) softwareNativeFrame.beginRetirementMutation();
+                traceRetirementPhase(request, "engine.destroySwapChain.begin");
                 engine.destroySwapChain(swapChain);
+                traceRetirementPhase(request, "engine.destroySwapChain.end");
                 // Real production v83 emulator #54 (run 40555928281) recorded
                 // am_anr while BACK returned from CALL; its software GPU
                 // reports ~4950ms fences on every native frame. Never wait for
@@ -1173,7 +1198,9 @@ public final class Celine3DView extends FrameLayout {
                 // waiting for the virtual GPU. Physical devices retain the
                 // prior synchronous surface teardown until separately tested.
                 if (SOFTWARE_EMULATOR) {
+                    traceRetirementPhase(request, "engine.flush.begin");
                     engine.flush();
+                    traceRetirementPhase(request, "engine.flush.end");
                     softwareNativeFrame.finishRetirementMutation();
                 } else engine.flushAndWait();
                 swapChain = null;

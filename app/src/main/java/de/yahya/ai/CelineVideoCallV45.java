@@ -73,6 +73,14 @@ final class CelineVideoCallV45 {
                 && (session.entryVisibilityPending || session.endingCall || session.overlay == null || session.transitionCover != null);
     }
 
+    // V80 owns the terminal post-removal pixel result. This notification runs
+    // on UI only; Session rechecks the exact view, frame and current CALL.
+    static void onSurfaceTransitionTerminal(Activity activity, Celine3DView view, boolean success) {
+        Session session;
+        synchronized (SESSIONS) { session = SESSIONS.get(activity); }
+        if (session != null) session.onSurfaceTransitionTerminal(view, success);
+    }
+
     static void onPaused(Activity activity) {
         Session s;
         synchronized (SESSIONS) { s = SESSIONS.get(activity); }
@@ -106,6 +114,9 @@ final class CelineVideoCallV45 {
         // Independent of the cover: the transition guard may clear its bitmap
         // while the required V45 visibility probe still owns its deadline.
         boolean entryVisibilityPending;
+        boolean callTransitionReady;
+        boolean callTransitionFailed;
+        CelineFrameReadinessV85.Frame entrySurfaceFrame;
         long callTransitionReadyStartedAt;
 
         ViewGroup originalStageParent;
@@ -201,6 +212,9 @@ final class CelineVideoCallV45 {
             callActive = true;
             callGeneration++;
             entryVisibilityPending = true;
+            callTransitionReady = false;
+            callTransitionFailed = false;
+            entrySurfaceFrame = null;
             paused = false;
             muted = false;
             awaitingReply = false;
@@ -384,7 +398,8 @@ final class CelineVideoCallV45 {
         }
 
         boolean currentEntry(long generation) {
-            return callActive && !endingCall && entryVisibilityPending && callGeneration == generation;
+            return callActive && !endingCall && !callTransitionFailed
+                    && entryVisibilityPending && callGeneration == generation;
         }
 
         void waitForStableCallStage(long generation, int lastWidth, int lastHeight, int stablePasses, int attempts) {
@@ -445,6 +460,13 @@ final class CelineVideoCallV45 {
         void revealReadyCall(long generation, CelineFrameReadinessV85.Frame frame) {
             if (!currentEntry(generation)) return;
             // Initial visibility is necessary, but not yet cover completion.
+            Celine3DView threeD = find3D(avatarStage);
+            if (threeD == null || CelineSurfaceTransitionGuardV80.callCompletion(threeD, frame)
+                    == CelineTransitionCompletionV85.Status.FAILED) {
+                rejectSurfaceTransition("V80 target failed before V45 reveal");
+                return;
+            }
+            entrySurfaceFrame = frame;
             entryVisibilityPending = false;
             ImageView cover = transitionCover;
             if (cover == null) {
@@ -452,25 +474,65 @@ final class CelineVideoCallV45 {
                 return;
             }
             cover.animate().alpha(0f).setDuration(180L).withEndAction(() -> {
-                if (!callActive || callGeneration != generation || transitionCover != cover) return;
+                if (!callActive || endingCall || callTransitionFailed
+                        || callGeneration != generation || transitionCover != cover) return;
                 clearTransitionCover();
                 if (cover.getParent() == null) finishReadyCall(generation, frame);
             }).start();
         }
 
+        void onSurfaceTransitionTerminal(Celine3DView view, boolean success) {
+            if (!callActive || endingCall || callTransitionReady || callTransitionFailed
+                    || find3D(avatarStage) != view
+                    || !CelineCallUpperBodyPresenceV55.isCallStage(view)) return;
+            if (!success) {
+                rejectSurfaceTransition("V80 target/cover completion failed");
+                return;
+            }
+            if (entrySurfaceFrame != null) finishReadyCall(callGeneration, entrySurfaceFrame);
+        }
+
+        void rejectSurfaceTransition(String reason) {
+            if (callTransitionReady || callTransitionFailed) return;
+            callTransitionFailed = true;
+            entryVisibilityPending = false;
+            entrySurfaceFrame = null;
+            main.removeCallbacks(monitor);
+            stopListeningOnly();
+            // Do not remove a retained cover or force a new native move on
+            // failure. Let the existing user exit path own any next transition.
+            if (transitionCover != null) {
+                transitionCover.setClickable(false);
+                transitionCover.setFocusable(false);
+            }
+            setCallStatus("3D-Übergang nicht bestätigt. Bitte App neu starten.");
+            Celine3DDiagnostics.record(activity, "V45-129", "CALL nicht freigegeben", reason);
+        }
+
         void finishReadyCall(long generation, CelineFrameReadinessV85.Frame frame) {
-            if (!callActive || callGeneration != generation || entryVisibilityPending
-                    || transitionCover != null) return;
+            if (!callActive || endingCall || callTransitionReady || callTransitionFailed
+                    || callGeneration != generation || entryVisibilityPending
+                    || transitionCover != null || entrySurfaceFrame != frame) return;
             Celine3DView threeD = find3D(avatarStage);
             if (threeD == null || threeD.currentReadyFrame() != frame
                     || !CelineCallUpperBodyPresenceV55.isCallStage(threeD)) {
-                abortCallAfterOverlay("CALL visibility retired during cover removal");
+                rejectSurfaceTransition("CALL visibility retired during cover removal");
                 return;
             }
+            CelineTransitionCompletionV85.Status completion =
+                    CelineSurfaceTransitionGuardV80.callCompletion(threeD, frame);
+            if (completion == CelineTransitionCompletionV85.Status.WAITING) return;
+            if (completion != CelineTransitionCompletionV85.Status.READY) {
+                rejectSurfaceTransition("V80 target/cover completion not verified");
+                return;
+            }
+            callTransitionReady = true;
+            entrySurfaceFrame = null;
             Celine3DDiagnostics.record(activity, "V45-121", "CALL Übergang visuell bereit",
                     "stableStage=true · productionFrameVisible=true · cameraLayoutSettled=true"
                             + " callGeneration=" + generation + " surfaceGeneration=" + frame.surface
-                            + " renderGeneration=" + frame.render + " v45CoverRemoved=true");
+                            + " renderGeneration=" + frame.render
+                            + " v45CoverRemoved=true v80PostRemovalVerified=true");
             if (Celine3DView.usesSoftwareRenderThread()) updateTimer();
             scheduleListen(300L);
         }
@@ -716,12 +778,14 @@ final class CelineVideoCallV45 {
         }
 
         void scheduleListen(long delay) {
-            if (!callActive || endingCall || entryPreparationPending || paused || muted || awaitingReply) return;
+            if (!callActive || endingCall || !callTransitionReady || entryPreparationPending
+                    || paused || muted || awaitingReply) return;
             main.postDelayed(this::startListeningNow, delay);
         }
 
         void startListeningNow() {
-            if (!callActive || endingCall || entryPreparationPending || paused || muted || awaitingReply || listening) return;
+            if (!callActive || endingCall || !callTransitionReady || entryPreparationPending
+                    || paused || muted || awaitingReply || listening) return;
             ensureRecognizer();
             if (recognizer == null) return;
             String state = mainStatusText().toLowerCase(Locale.GERMANY);
@@ -787,6 +851,8 @@ final class CelineVideoCallV45 {
             }
             endingCall = true;
             entryVisibilityPending = false;
+            callTransitionReady = false;
+            entrySurfaceFrame = null;
             final long generation = ++callGeneration;
             paused = true;
             muted = false;
@@ -946,8 +1012,7 @@ final class CelineVideoCallV45 {
 
         void updateTimer() {
             if (timer == null || callStartedAt <= 0) return;
-            if (Celine3DView.usesSoftwareRenderThread() && entryVisibilityPending
-                    && transitionCover != null) return;
+            if (Celine3DView.usesSoftwareRenderThread() && !callTransitionReady) return;
             long seconds = Math.max(0L, (SystemClock.elapsedRealtime() - callStartedAt) / 1000L);
             String text = String.format(Locale.GERMANY, "%02d:%02d", seconds / 60L, seconds % 60L);
             if (!Celine3DView.usesSoftwareRenderThread() || !text.contentEquals(timer.getText())) timer.setText(text);
