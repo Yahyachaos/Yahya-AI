@@ -4,6 +4,7 @@ set -euo pipefail
 PACKAGE="de.yahya.ai"
 MARKER="celine-ci-camera-zoom-v70"
 V85_PROOF="${CELINE_EXPECT_MEASURED_V85:-false}"
+ZOOM_CALL_TOKEN=
 if [[ "$V85_PROOF" == true ]]; then
   source ci/celine-camera-frame-v85-proof.sh
   v85_zoom_request() { v85_camera_request "$@" && [[ "$V85_FRAME_STATE" == *"measured=true"* ]]; }
@@ -11,6 +12,15 @@ fi
 
 fail() {
   echo "ZOOM ERROR: $*" >&2
+  if [[ "$V85_PROOF" == true ]]; then
+    # Preserve the second-entry logs even when the new readiness check fails.
+    # This evidence is diagnostic only and never changes the failing exit.
+    local rc=0
+    if mkdir -p real-candidate-zoom-diagnostics; then
+      timeout 12s adb logcat -d -v threadtime > real-candidate-zoom-diagnostics/failure-logcat.txt 2> real-candidate-zoom-diagnostics/failure-logcat.stderr || rc=$?
+      printf 'LOGCAT_RC=%s\n' "$rc" > real-candidate-zoom-diagnostics/failure-logcat.status || true
+    fi
+  fi
   adb logcat -d | grep -E 'de\.yahya\.ai|V80-21|V70-14|V70-15|V60-12|REN-|FATAL EXCEPTION|SIGABRT' | tail -260 || true
   exit 1
 }
@@ -40,12 +50,53 @@ raise SystemExit(2)
 PY
 }
 
+# Camera metadata is not composed-display readiness. Require the current
+# entry's existing lifecycle stage validator before changing the camera.
+current_zoom_stage() {
+  local target="$1" live_pid
+  live_pid="$(timeout 5s adb shell pidof "$PACKAGE" | tr -d '\r')" || return 1
+  [[ "$live_pid" == "$PID_HOME" && "$PID_HOME" =~ ^[1-9][0-9]*$ ]] || return 1
+  timeout 5s adb logcat -d -v threadtime | python3 ci/celine_call_stage_proof.py token "$PID_HOME" "$target"
+}
+
+wait_zoom_stage() {
+  local target="$1" token end=$((SECONDS + 25))
+  while (( SECONDS < end )); do
+    if token="$(current_zoom_stage "$target" 2>/dev/null)" && [[ -n "$token" ]]; then
+      printf '%s\n' "$token"
+      return 0
+    fi
+    sleep 1
+  done
+  return 1
+}
+
+require_zoom_stage() {
+  local expected="$1" token="$2" current
+  [[ -n "$token" ]] || fail "missing $expected generation token"
+  current="$(current_zoom_stage "$expected")" || fail "$expected no longer ready"
+  [[ "$current" == "$token" ]] || fail "$expected generation changed during zoom proof"
+}
+
+require_zoom_camera_generation() {
+  local token="$1" pid stage serial transition surface render
+  IFS=: read -r pid stage serial transition surface render <<< "$token"
+  [[ "$pid" == "$PID_HOME" && "$surface" =~ ^[0-9]+$ && "$render" =~ ^[0-9]+$ &&
+     "$V85_FRAME_STATE" == *" stage=$stage "* &&
+     "$V85_FRAME_STATE" == *" surface=$surface "* &&
+     "$V85_FRAME_STATE" == *" render=$render "* ]] ||
+    fail "camera frame not bound to current $stage generation"
+}
+
 set_zoom() {
   local requested="$1"
   local expected="${2:-$1}"
   if [[ "$V85_PROOF" == true ]]; then
+    require_zoom_stage CALL "$ZOOM_CALL_TOKEN"
     v85_zoom_request CALL "$requested" "$expected" || fail "actual software camera request failed: $requested -> $expected"
+    require_zoom_camera_generation "$ZOOM_CALL_TOKEN"
     sleep 2
+    require_zoom_stage CALL "$ZOOM_CALL_TOKEN"
     return 0
   fi
   adb shell "run-as $PACKAGE sh -c 'printf %s $requested > files/$MARKER.tmp && mv files/$MARKER.tmp files/$MARKER'" \
@@ -97,6 +148,27 @@ capture_fresh_call_viewport() {
   (( cleanup_rc == 0 )) || fail "CALL viewport cleanup failed"
 }
 
+# #1958 contained both transition covers as direct ImageView children of
+# android:id/content. Normal HOME/CALL hierarchies have neither.
+fresh_zoom_stage_xml() {
+  local expected="$1" token="$2" name="$3" remote
+  require_zoom_stage "$expected" "$token"
+  remote="/sdcard/celine-zoom-$(python3 -c 'import uuid; print(uuid.uuid4().hex)').xml"
+  rm -f "$name.xml"
+  capture_fresh_call_viewport "$remote" "$name"
+  python3 ci/celine_call_stage_proof.py xml "$PACKAGE" "$expected" "$name.xml" ||
+    fail "fresh $expected controls missing"
+  python3 - "$name.xml" "$PACKAGE" <<'PY' || fail "transition cover remains in $expected"
+import sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+content = [n for n in root.iter('node') if n.get('resource-id') == 'android:id/content'
+           and n.get('package') == sys.argv[2]]
+if len(content) != 1 or any(n.get('class') == 'android.widget.ImageView' for n in content[0]):
+    raise SystemExit('transition cover present or content ambiguous')
+PY
+  require_zoom_stage "$expected" "$token"
+}
+
 capture_zoom() {
   local value="$1"
   local name="$2"
@@ -105,9 +177,8 @@ capture_zoom() {
   if [[ "$V85_PROOF" == true && "$name" =~ ^real-candidate-zoom-call-(normal|head|face)\.png$ ]]; then
     stage_capture=true
     before_line="$(tail -n1 real-candidate-camera-v85-frames.txt)" || fail "missing pre-capture camera state"
-    remote="/sdcard/celine-zoom-$(python3 -c 'import uuid; print(uuid.uuid4().hex)').xml"
-    rm -f "$name.xml" "$name.stage"
-    capture_fresh_call_viewport "$remote" "$name"
+    rm -f "$name.stage"
+    fresh_zoom_stage_xml CALL "$ZOOM_CALL_TOKEN" "$name"
   fi
   rm -f "$name"
   adb exec-out screencap -p > "$name"
@@ -116,6 +187,8 @@ capture_zoom() {
   if [[ "$V85_PROOF" == true ]]; then
     v85_zoom_request CALL observe "$value" || fail "post-image software camera observation failed"
     [[ "$V85_FRAME_STATE" == "$before" ]] || fail "camera epoch/pose changed across image"
+    require_zoom_camera_generation "$ZOOM_CALL_TOKEN"
+    require_zoom_stage CALL "$ZOOM_CALL_TOKEN"
     if [[ "$stage_capture" == true ]]; then
       local after_line image_sha xml_sha
       after_line="$(tail -n1 real-candidate-camera-v85-frames.txt)" || fail "missing post-capture camera state"
@@ -131,18 +204,33 @@ PID_HOME="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r ' || true)"
 
 # The preceding candidate lifecycle proof returns to HOME. Re-enter the real CALL surface and drive
 # only the private debug marker that feeds the same cameraZoom field as production pinch.
-wait_text "Mit Celin" /sdcard/celine-v80-zoom-home.xml real-candidate-zoom-home.xml
 if [[ "$V85_PROOF" == true ]]; then
+  PID_HOME="$(timeout 5s adb shell pidof "$PACKAGE" | tr -d '\r')" || fail "HOME PID unavailable"
+  [[ "$PID_HOME" =~ ^[1-9][0-9]*$ ]] || fail "invalid HOME PID"
+  ZOOM_HOME_TOKEN="$(wait_zoom_stage HOME)" || fail "current HOME generation unavailable before second CALL"
   v85_zoom_request HOME observe 1.0 || fail "actual HOME default camera unavailable"
-fi
-read -r CALL_X CALL_Y <<< "$(center_for real-candidate-zoom-home.xml "Mit Celin")"
-[[ -n "${CALL_X:-}" && -n "${CALL_Y:-}" ]] || fail "CALL entry coordinates missing"
-adb shell input tap "$CALL_X" "$CALL_Y"
-wait_text "Live mit Celin" /sdcard/celine-v80-zoom-call.xml real-candidate-zoom-call.xml
-sleep 4
-if [[ "$V85_PROOF" == true ]]; then
-  v85_zoom_request CALL observe 0.7 || fail "actual software default CALL framing unavailable"
+  require_zoom_camera_generation "$ZOOM_HOME_TOKEN"
+  fresh_zoom_stage_xml HOME "$ZOOM_HOME_TOKEN" real-candidate-zoom-home
+  read -r CALL_X CALL_Y <<< "$(center_for real-candidate-zoom-home.xml "📞  Mit Celin videochatten")"
 else
+  wait_text "Mit Celin" /sdcard/celine-v80-zoom-home.xml real-candidate-zoom-home.xml
+  read -r CALL_X CALL_Y <<< "$(center_for real-candidate-zoom-home.xml "Mit Celin")"
+fi
+[[ -n "${CALL_X:-}" && -n "${CALL_Y:-}" ]] || fail "CALL entry coordinates missing"
+if [[ "$V85_PROOF" == true ]]; then
+  require_zoom_stage HOME "$ZOOM_HOME_TOKEN"
+fi
+adb shell input tap "$CALL_X" "$CALL_Y"
+if [[ "$V85_PROOF" == true ]]; then
+  ZOOM_CALL_TOKEN="$(wait_zoom_stage CALL)" || fail "second CALL did not complete its own visibility/cover transition"
+  fresh_zoom_stage_xml CALL "$ZOOM_CALL_TOKEN" real-candidate-zoom-call
+  v85_zoom_request CALL observe 0.7 || fail "actual software default CALL framing unavailable"
+  require_zoom_camera_generation "$ZOOM_CALL_TOKEN"
+  require_zoom_stage CALL "$ZOOM_CALL_TOKEN"
+  printf '%s\n' "$ZOOM_HOME_TOKEN" "$ZOOM_CALL_TOKEN" > real-candidate-zoom-diagnostics/entry-generations.txt
+else
+  wait_text "Live mit Celin" /sdcard/celine-v80-zoom-call.xml real-candidate-zoom-call.xml
+  sleep 4
   grep -Fq 'V80-210' <(adb logcat -d) || fail "v80 default CALL framing did not activate"
 fi
 
@@ -174,12 +262,22 @@ python3 ci/check-camera-zoom-range.py "${zoom_face_args[@]}" \
 set_zoom "1.2"
 set_zoom "9.0" "4.6"
 set_zoom "1.2"
-adb shell input keyevent 4
-wait_text "Mit Celin" /sdcard/celine-v80-zoom-return.xml real-candidate-zoom-home-return.xml
-sleep 2
 if [[ "$V85_PROOF" == true ]]; then
+  fresh_zoom_stage_xml CALL "$ZOOM_CALL_TOKEN" real-candidate-zoom-call-preback
+  require_zoom_stage CALL "$ZOOM_CALL_TOKEN"
+fi
+adb shell input keyevent 4
+if [[ "$V85_PROOF" == true ]]; then
+  ZOOM_RETURN_TOKEN="$(wait_zoom_stage HOME)" || fail "second HOME return did not complete its own visibility/cover transition"
+  [[ "$ZOOM_RETURN_TOKEN" != "$ZOOM_HOME_TOKEN" ]] || fail "stale HOME generation"
+  fresh_zoom_stage_xml HOME "$ZOOM_RETURN_TOKEN" real-candidate-zoom-home-return
   v85_zoom_request HOME observe 1.0 || fail "actual software HOME restore unavailable"
+  require_zoom_camera_generation "$ZOOM_RETURN_TOKEN"
+  require_zoom_stage HOME "$ZOOM_RETURN_TOKEN"
   return_camera="$V85_FRAME_STATE"
+else
+  wait_text "Mit Celin" /sdcard/celine-v80-zoom-return.xml real-candidate-zoom-home-return.xml
+  sleep 2
 fi
 adb exec-out screencap -p > real-candidate-zoom-home-return.png
 python3 ci/check-real-celine-render.py real-candidate-zoom-home-return.png ZOOM_HOME_RETURN
@@ -187,6 +285,8 @@ python3 ci/check-celine-person-presence.py real-candidate-zoom-home-return.png Z
 if [[ "$V85_PROOF" == true ]]; then
   v85_zoom_request HOME observe 1.0 || fail "post-return camera unavailable"
   [[ "$V85_FRAME_STATE" == "$return_camera" ]] || fail "HOME return camera changed across image"
+  require_zoom_camera_generation "$ZOOM_RETURN_TOKEN"
+  require_zoom_stage HOME "$ZOOM_RETURN_TOKEN"
 fi
 
 PID_RETURN="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r ' || true)"
