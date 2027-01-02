@@ -426,24 +426,35 @@ final class CelineVideoCallV45 {
 
         void revealReadyCall(long generation, CelineFrameReadinessV85.Frame frame) {
             if (!currentEntry(generation)) return;
-            // Required, on-time visibility finished for this entry. The existing
-            // cover condition continues to suppress optional copies during fade.
+            // Initial visibility is necessary, but not yet cover completion.
             entryVisibilityPending = false;
-            Celine3DDiagnostics.record(activity, "V45-121", "CALL Übergang visuell bereit",
-                    "stableStage=true · productionFrameVisible=true · cameraLayoutSettled=true"
-                            + " callGeneration=" + generation + " surfaceGeneration=" + frame.surface
-                            + " renderGeneration=" + frame.render);
             ImageView cover = transitionCover;
-            if (Celine3DView.usesSoftwareRenderThread()) updateTimer();
             if (cover == null) {
-                scheduleListen(300L);
+                finishReadyCall(generation, frame);
                 return;
             }
             cover.animate().alpha(0f).setDuration(180L).withEndAction(() -> {
-                if (!callActive || callGeneration != generation) return;
-                if (transitionCover == cover) clearTransitionCover();
-                if (transitionCover == null) scheduleListen(300L);
+                if (!callActive || callGeneration != generation || transitionCover != cover) return;
+                clearTransitionCover();
+                if (cover.getParent() == null) finishReadyCall(generation, frame);
             }).start();
+        }
+
+        void finishReadyCall(long generation, CelineFrameReadinessV85.Frame frame) {
+            if (!callActive || callGeneration != generation || entryVisibilityPending
+                    || transitionCover != null) return;
+            Celine3DView threeD = find3D(avatarStage);
+            if (threeD == null || threeD.currentReadyFrame() != frame
+                    || !CelineCallUpperBodyPresenceV55.isCallStage(threeD)) {
+                abortCallAfterOverlay("CALL visibility retired during cover removal");
+                return;
+            }
+            Celine3DDiagnostics.record(activity, "V45-121", "CALL Übergang visuell bereit",
+                    "stableStage=true · productionFrameVisible=true · cameraLayoutSettled=true"
+                            + " callGeneration=" + generation + " surfaceGeneration=" + frame.surface
+                            + " renderGeneration=" + frame.render + " v45CoverRemoved=true");
+            if (Celine3DView.usesSoftwareRenderThread()) updateTimer();
+            scheduleListen(300L);
         }
 
         void abortCallBeforeOverlay(String reason) {

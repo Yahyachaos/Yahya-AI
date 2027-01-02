@@ -134,6 +134,9 @@ public final class Celine3DView extends FrameLayout {
     private final HandlerThread softwareRenderThread;
     private final Handler softwareRenderHandler;
     private volatile boolean softwareSurfaceValid;
+    // Same bounded retirement wait as the existing 48 x 140ms guard; no proof deadline extension.
+    private static final long SOFTWARE_RETIREMENT_BUDGET_MS = 6720L;
+    private final CelineSurfaceRetirementV85 softwareRetirement = new CelineSurfaceRetirementV85();
     // Permanent controller rejection: close the admitted frame on its retained
     // Surface, retire the native SwapChain, and only then remove the UI child.
     private volatile boolean softwareRemovalRequested;
@@ -167,6 +170,8 @@ public final class Celine3DView extends FrameLayout {
             new CelineNativeFrameTransactionV85();
     private volatile Engine engine;
     private final CelineProducerFenceV85<Fence> producerFence = new CelineProducerFenceV85<>();
+    // Separate fence: startup buffer admission must not overwrite retirement acknowledgement.
+    private final CelineProducerFenceV85<Fence> retirementFence = new CelineProducerFenceV85<>();
     private final CelineProducerFenceV85.Driver<Fence> producerDriver =
             new CelineProducerFenceV85.Driver<Fence>() {
         @Override public Fence insert() { return engine.createFence(); }
@@ -277,7 +282,7 @@ public final class Celine3DView extends FrameLayout {
     // main thread only snapshots view state and posts nonblocking work.
     private boolean softwareFrameCurrent(int serial, int surfaceSerial, SwapChain chain) {
         return running && !softwareRemovalRequested && renderError == null
-                && serial == softwareRenderSerial && softwareSurfaceValid
+                && serial == softwareRenderSerial && softwareSurfaceValid && softwareRetirement.ready()
                 && surfaceSerial == softwareSurfaceSerial && appliedSurfaceSerial == surfaceSerial
                 && chain != null && chain == swapChain;
     }
@@ -605,9 +610,9 @@ public final class Celine3DView extends FrameLayout {
                 Celine3DDiagnostics.record(appContext, "REN-320", "Surface created", "valid=" + isSurfaceReady());
                 final int serial = ++softwareSurfaceSerial;
                 if (SOFTWARE_EMULATOR) {
+                    softwareRetirement.created();
                     softwareSurfaceValid = true;
-                    softwareRenderHandler.post(() -> {
-                        if (softwareRemovalRequested || serial != softwareSurfaceSerial || renderError != null) return;
+                    queueSoftwareSurfaceWork(serial, () -> {
                         try { createSwapChain(holder); }
                         catch (Throwable error) {
                             renderError = error;
@@ -627,13 +632,17 @@ public final class Celine3DView extends FrameLayout {
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
                 Celine3DDiagnostics.record(appContext, "REN-322", "Surface changed",
                         width + "x" + height + " format=" + format);
+                // A resize of the old holder is not a fresh Surface after detach.
+                if (SOFTWARE_EMULATOR && !softwareRetirement.allowsChange()) {
+                    android.util.Log.i("Celine3D", "REN-RETIRE ignored change before fresh create");
+                    return;
+                }
                 final int serial = ++softwareSurfaceSerial;
                 if (SOFTWARE_EMULATOR) {
                     softwareWidth = width;
                     softwareHeight = height;
                     softwareSurfaceValid = true;
-                    softwareRenderHandler.post(() -> {
-                        if (softwareRemovalRequested || serial != softwareSurfaceSerial || renderError != null) return;
+                    queueSoftwareSurfaceWork(serial, () -> {
                         try {
                             if (swapChain == null) createSwapChain(holder);
                             if (swapChain == null || renderError != null) return;
@@ -663,10 +672,16 @@ public final class Celine3DView extends FrameLayout {
 
             @Override public void surfaceDestroyed(SurfaceHolder holder) {
                 Celine3DDiagnostics.record(appContext, "REN-323", "Surface destroyed", "stop/destroy swapchain");
-                ++softwareSurfaceSerial;
+                final int retired = ++softwareSurfaceSerial;
                 if (SOFTWARE_EMULATOR) {
                     softwareSurfaceValid = false;
-                    softwareRenderHandler.post(() -> destroySwapChain());
+                    presentedFrame = null;
+                    if (softwareRemovalRequested) return; // permanent retirement already owns teardown
+                    final CelineSurfaceRetirementV85.Request request = softwareRetirement.request(
+                            retired, SystemClock.elapsedRealtime() + SOFTWARE_RETIREMENT_BUDGET_MS);
+                    if (!softwareRenderHandler.post(() -> retireSoftwareSurface(request))) {
+                        recordSoftwareRetirementFailure(new IllegalStateException("Owner rejected Surface retirement"));
+                    }
                     return;
                 }
                 destroySwapChain();
@@ -1011,6 +1026,85 @@ public final class Celine3DView extends FrameLayout {
         return Math.max(min, Math.min(max, value));
     }
 
+    // The old holder's destruction callback may arrive AFTER the parent is reattached
+    // (#1966 API29: old surface=7/render=5 submitted before REN-323). Neither a
+    // Java detach nor two UI traversals acknowledges native command retirement.
+    private void queueSoftwareSurfaceWork(int serial, Runnable operation) {
+        if (!softwareRenderHandler.post(() -> runSoftwareSurfaceWork(serial, operation))) {
+            recordSoftwareRetirementFailure(new IllegalStateException("Owner rejected Surface work"));
+        }
+    }
+
+    private void runSoftwareSurfaceWork(int serial, Runnable operation) {
+        if (softwareRemovalRequested || serial != softwareSurfaceSerial || renderError != null
+                || !softwareSurfaceValid || !softwareRetirement.allowsChange()) return;
+        CelineSurfaceRetirementV85.Request pending = softwareRetirement.pending();
+        if (pending != null) {
+            if (pending.expired(SystemClock.elapsedRealtime())) {
+                recordSoftwareRetirementFailure(new IllegalStateException("Surface retirement deadline expired"));
+            } else if (!softwareRenderHandler.postDelayed(
+                    () -> runSoftwareSurfaceWork(serial, operation), 70L)) {
+                recordSoftwareRetirementFailure(new IllegalStateException("Owner rejected retirement wait"));
+            }
+            return;
+        }
+        if (softwareRetirement.ready() && serial == softwareSurfaceSerial
+                && softwareSurfaceValid && renderError == null) operation.run();
+    }
+
+    private void retireSoftwareSurface(CelineSurfaceRetirementV85.Request request) {
+        if (softwareRemovalRequested || !softwareRetirement.isCurrent(request) || renderError != null) return;
+        try {
+            destroySwapChain();
+            if (renderError != null || !softwareRetirement.isCurrent(request)) return;
+            if (engine == null) {
+                if (swapChain != null) throw new IllegalStateException("Surface chain without Engine");
+                acknowledgeSoftwareRetirement(request);
+                return;
+            }
+            if (!retirementFence.arm(request, producerDriver)) {
+                throw new IllegalStateException("Missing retirement fence");
+            }
+            pollSoftwareRetirement(request);
+        } catch (Throwable error) {
+            recordSoftwareRetirementFailure(error);
+        }
+    }
+
+    private void pollSoftwareRetirement(CelineSurfaceRetirementV85.Request request) {
+        if (softwareRemovalRequested || renderError != null) return;
+        try {
+            if (!softwareRetirement.isCurrent(request)) {
+                if (retirementFence.awaiting(request)) retirementFence.retire(producerDriver);
+                return;
+            }
+            if (request.expired(SystemClock.elapsedRealtime())) {
+                throw new IllegalStateException("Surface retirement fence deadline expired");
+            }
+            if (retirementFence.poll(request, true, producerDriver)) {
+                if (!softwareRenderHandler.postDelayed(() -> pollSoftwareRetirement(request), 70L)) {
+                    throw new IllegalStateException("Owner rejected retirement fence poll");
+                }
+                return;
+            }
+            if (!retirementFence.canCopy(request)) {
+                throw new IllegalStateException("Surface retirement fence incomplete");
+            }
+            acknowledgeSoftwareRetirement(request);
+        } catch (Throwable error) {
+            recordSoftwareRetirementFailure(error);
+        }
+    }
+
+    private void acknowledgeSoftwareRetirement(CelineSurfaceRetirementV85.Request request) {
+        if (softwareRetirement.acknowledge(request, SystemClock.elapsedRealtime())) {
+            android.util.Log.i("Celine3D", "REN-RETIRE acknowledged surface=" + request.surface
+                    + " nativeCommandsRetired=true composedDisplayVerified=false");
+        } else if (softwareRetirement.isCurrent(request)) {
+            recordSoftwareRetirementFailure(new IllegalStateException("Surface retirement acknowledgement late"));
+        }
+    }
+
     private void createSwapChain(SurfaceHolder holder) {
         if (SOFTWARE_EMULATOR && (renderError != null || !softwareNativeFrame.isIdle())) return;
         if (holder == null || holder.getSurface() == null || !holder.getSurface().isValid()) {
@@ -1161,6 +1255,7 @@ public final class Celine3DView extends FrameLayout {
 
     private boolean frameEpochCurrent(CelineFrameReadinessV85.Frame frame) {
         return frame != null && running && renderError == null && swapChain != null
+                && (!SOFTWARE_EMULATOR || (softwareSurfaceValid && softwareRetirement.ready()))
                 && appliedSurfaceSerial == softwareSurfaceSerial
                 && frame.matches(softwareSurfaceSerial, softwareRenderSerial, readyRoomIdentity());
     }
@@ -1561,6 +1656,7 @@ public final class Celine3DView extends FrameLayout {
                 // Quarantine the owner/chain instead of a blind retry or UI wait.
                 softwareNativeFrame.beginRetirementMutation();
                 if (SOFTWARE_PRODUCER_FENCE) producerFence.retire(producerDriver);
+                retirementFence.retire(producerDriver);
                 if (swapChain != null) {
                     engine.destroySwapChain(swapChain);
                     swapChain = null;
@@ -1607,6 +1703,14 @@ public final class Celine3DView extends FrameLayout {
     }
 
     @Override protected void onDetachedFromWindow() {
+        if (SOFTWARE_EMULATOR) {
+            // Invalidate immediately, even when SurfaceHolder destruction is deferred.
+            softwareRetirement.invalidateAttachment();
+            softwareSurfaceValid = false;
+            presentedFrame = null;
+            ++softwareSurfaceSerial;
+            android.util.Log.i("Celine3D", "REN-RETIRE detach invalidated surface=" + softwareSurfaceSerial);
+        }
         Celine3DDiagnostics.record(appContext, "REN-326",
                 "Celine3DView detached", "stop renderer");
         stopRendering();

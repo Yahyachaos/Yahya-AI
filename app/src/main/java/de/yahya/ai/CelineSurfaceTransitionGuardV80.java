@@ -63,6 +63,7 @@ final class CelineSurfaceTransitionGuardV80 {
         boolean snapshotInFlight;
         volatile boolean installed;
         boolean surfaceHeldInvisible;
+        volatile boolean transitionFailed;
         int lastLeft;
         int lastTop;
         int lastWidth;
@@ -72,7 +73,7 @@ final class CelineSurfaceTransitionGuardV80 {
         volatile long transitionGeneration;
 
         boolean generationCurrent(long generation) {
-            return installed && transitionGeneration == generation;
+            return installed && !transitionFailed && transitionGeneration == generation;
         }
 
         void postGuarded(Runnable action, long delay) {
@@ -124,7 +125,7 @@ final class CelineSurfaceTransitionGuardV80 {
         }
 
         void captureSurfaceFrame() {
-            if (!view.hasInitialVisibilityConfirmation() || snapshotInFlight || cover != null
+            if (transitionFailed || !view.hasInitialVisibilityConfirmation() || snapshotInFlight || cover != null
                     || surfaceHeldInvisible || !surface.isAttachedToWindow()) return;
             final boolean emulator = Celine3DView.usesSoftwareRenderThread();
             // The real entry click takes priority over new optional work. An already
@@ -202,6 +203,7 @@ final class CelineSurfaceTransitionGuardV80 {
 
         @Override public void onViewDetachedFromWindow(View v) {
             ++transitionGeneration;
+            transitionFailed = false;
             main.removeCallbacks(snapshotLoop);
             if (!installed || lastFrame == null || lastFrame.isRecycled()
                     || lastWidth <= 1 || lastHeight <= 1) {
@@ -217,6 +219,7 @@ final class CelineSurfaceTransitionGuardV80 {
         @Override public void onViewAttachedToWindow(View v) {
             if (!installed) return;
             ++transitionGeneration;
+            transitionFailed = false;
             optionalSnapshotNotBefore = 0L;
             main.removeCallbacks(snapshotLoop);
             if (surfaceHeldInvisible) {
@@ -249,7 +252,7 @@ final class CelineSurfaceTransitionGuardV80 {
                 surfaceHeldInvisible = true;
                 Celine3DDiagnostics.record(activity, "V80-514",
                         "Retired SurfaceView vor Reparent explizit ausgeblendet",
-                        "surfaceVisibility=INVISIBLE compositorRetirement=true");
+                        "surfaceVisibility=INVISIBLE compositorRetirementVerified=false");
             } catch (Throwable error) {
                 surfaceHeldInvisible = false;
                 Celine3DDiagnostics.error(activity, "V80-519",
@@ -274,9 +277,9 @@ final class CelineSurfaceTransitionGuardV80 {
                 surfaceHeldInvisible = false;
                 transitionStartedAt = SystemClock.elapsedRealtime();
                 Celine3DDiagnostics.record(activity, "V80-515",
-                        "Replacement SurfaceView nach Compositor-Retirement freigegeben",
+                        "Replacement SurfaceView nach UI-Traversals freigegeben",
                         "retiredUiFrames=" + RETIRED_SURFACE_UI_FRAMES
-                                + " surfaceVisibility=VISIBLE");
+                                + " surfaceVisibility=VISIBLE compositorRetirementVerified=false");
                 if (cover == null) {
                     postGuarded(this::resumeSnapshots, 140L);
                 } else {
@@ -322,10 +325,13 @@ final class CelineSurfaceTransitionGuardV80 {
         }
 
         void waitForReady(int priorWidth, int priorHeight, int stablePasses, int attempts) {
-            if (!installed || cover == null) return;
+            if (!installed || transitionFailed || cover == null) return;
             if (surfaceHeldInvisible || !view.isAttachedToWindow()) {
                 if (attempts < MAX_READY_ATTEMPTS) {
                     postGuarded(() -> waitForReady(priorWidth, priorHeight, 0, attempts + 1), 140L);
+                } else {
+                    failTransition("V80-517", "Target Surface unavailable", attempts,
+                            SystemClock.elapsedRealtime() - transitionStartedAt);
                 }
                 return;
             }
@@ -335,11 +341,9 @@ final class CelineSurfaceTransitionGuardV80 {
                     ? stablePasses + 1 : 0;
             long elapsed = SystemClock.elapsedRealtime() - transitionStartedAt;
             if (attempts >= MAX_READY_ATTEMPTS) {
-                Celine3DDiagnostics.record(activity, "V80-517",
-                        "CALL Surface-Transition Cover Timeout",
-                        "coverRetained=false attempts=" + attempts + " elapsed=" + elapsed);
-                removeCover(true);
-                waitForCoverFreeDirectFrame(POST_REMOVAL_UI_FRAMES, 0);
+                // #1966: timeout used to remove the cover, then a later direct
+                // copy emitted V80-512 although the actual display was black.
+                failTransition("V80-517", "Target not verified before cover deadline", attempts, elapsed);
                 return;
             }
             if (elapsed < MIN_READY_MS || nextStable < 3 || snapshotInFlight) {
@@ -355,6 +359,13 @@ final class CelineSurfaceTransitionGuardV80 {
                 postGuarded(() -> waitForReady(width, height, 0, attempts + 1), 140L);
                 return;
             }
+            final boolean call = CelineCallUpperBodyPresenceV55.isCallStage(view);
+            // V45 owns its entry cover and visibility confirmation. Do not copy
+            // against its active fade or cancel its pending completion callback.
+            if (call && (CelineVideoCallV45.isEntryTransitionPending(activity) || !v45CoverAbsent())) {
+                postGuarded(() -> waitForReady(width, height, 0, attempts + 1), 140L);
+                return;
+            }
             final Bitmap bitmap;
             try {
                 bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
@@ -364,7 +375,6 @@ final class CelineSurfaceTransitionGuardV80 {
             }
             final long generation = transitionGeneration;
             final CelineFrameReadinessV85.Frame frame = view.currentReadyFrame();
-            final boolean call = CelineCallUpperBodyPresenceV55.isCallStage(view);
             final ImageView expectedCover = cover;
             if (frame == null) {
                 bitmap.recycle();
@@ -382,7 +392,8 @@ final class CelineSurfaceTransitionGuardV80 {
                         return;
                     }
                     if (!frameCurrent(generation, frame, call) || result != PixelCopy.SUCCESS
-                            || !hasVisibleCelinePixels(bitmap) || !clearV45TransitionCover()) {
+                            || !hasVisibleCelinePixels(bitmap)
+                            || !(call ? v45CoverAbsent() : clearV45TransitionCover())) {
                         bitmap.recycle();
                         postGuarded(() -> waitForReady(width, height, 0, attempts + 1), 140L);
                         return;
@@ -489,15 +500,26 @@ final class CelineSurfaceTransitionGuardV80 {
         void retryCoverFreeDirectFrame(int uiFramesRemaining, int attempts) {
             if (!installed || cover != null) return;
             if (attempts >= MAX_READY_ATTEMPTS) {
-                resumeSnapshots();
-                Celine3DDiagnostics.record(activity, "V80-516",
-                        "CALL Surface-Transition Direct-Frame Timeout",
-                        "v80ReadyMarkerSuppressed=true attempts=" + attempts
-                                + " coverRemoved=true");
+                failTransition("V80-516", "Post-removal direct frame unverified", attempts,
+                        SystemClock.elapsedRealtime() - transitionStartedAt);
                 return;
             }
             postGuarded(
                     () -> waitForCoverFreeDirectFrame(uiFramesRemaining, attempts + 1), 140L);
+        }
+
+        void failTransition(String code, String reason, int attempts, long elapsed) {
+            if (transitionFailed) return;
+            transitionFailed = true;
+            main.removeCallbacks(snapshotLoop);
+            Celine3DDiagnostics.record(activity, code, "Surface-Transition nicht freigegeben",
+                    reason + " coverRetained=" + (cover != null) + " attempts=" + attempts
+                            + " elapsed=" + elapsed + " v80ReadyMarkerSuppressed=true");
+            // Keep the last genuine cover if available, visibly report failure,
+            // and let a new user transition invalidate it; never label it READY.
+            android.widget.Toast.makeText(activity,
+                    "3D-Übergang konnte nicht bestätigt werden. Bitte erneut versuchen.",
+                    android.widget.Toast.LENGTH_SHORT).show();
         }
 
         boolean hasVisibleCelinePixels(Bitmap bitmap) {
