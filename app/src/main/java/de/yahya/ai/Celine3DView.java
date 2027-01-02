@@ -1430,8 +1430,21 @@ public final class Celine3DView extends FrameLayout {
     // UI transition guard uses the same generation identity as visibility probes.
     CelineFrameReadinessV85.Frame currentReadyFrame() {
         CelineFrameReadinessV85.Frame frame = presentedFrame;
-        return isAttachedToWindow() && getWidth() > 0 && getHeight() > 0
-                && isSurfaceReady() && frameEpochCurrent(frame) ? frame : null;
+        if (!isAttachedToWindow() || getWidth() <= 0 || getHeight() <= 0
+                || !isSurfaceReady() || !frameEpochCurrent(frame)) return null;
+        // The owner has applied the viewport for this serial, but the UI may
+        // already be laying out the next size before surfaceChanged arrives.
+        // Reject that gap before any PixelCopy is admitted. Holder dimensions
+        // are not themselves a presented-buffer proof; real copy still gates.
+        if (SOFTWARE_EMULATOR) {
+            android.graphics.Rect holderFrame = surfaceView.getHolder().getSurfaceFrame();
+            if (holderFrame == null || softwareWidth <= 0 || softwareHeight <= 0
+                    || holderFrame.width() != softwareWidth || holderFrame.height() != softwareHeight
+                    || surfaceView.getWidth() != softwareWidth || surfaceView.getHeight() != softwareHeight
+                    || getWidth() != softwareWidth || getHeight() != softwareHeight
+                    || !frameEpochCurrent(frame)) return null;
+        }
+        return frame;
     }
 
     public void verifyVisibleFrame(Handler handler, VisibilityCallback callback) {

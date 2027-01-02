@@ -124,21 +124,11 @@ final class CelineVideoChatV44 {
                     "Backdrop hinter transparenter Filament-Surface");
         }
 
-        ViewGroup.LayoutParams lp = stage.getLayoutParams();
-        // HOME owns this legacy fixed stage height. During CALL the v45 reference-aspect slot is
-        // authoritative; resizing its child here made the Filament surface 1016x998 inside a
-        // 1016x813 slot, changing camera aspect/projection and clipping the reference composition.
-        if (lp != null && !isCallLocked(threeD)) {
-            float d = Math.max(1f, activity.getResources().getDisplayMetrics().density);
-            int screenH = activity.getResources().getDisplayMetrics().heightPixels;
-            int target = Math.min(Math.round(455f * d), Math.round(screenH * 0.53f));
-            int minimum = Math.round(380f * d);
-            target = Math.max(minimum, target);
-            if (lp.height != target) {
-                lp.height = target;
-                stage.setLayoutParams(lp);
-            }
-        }
+        // Stage dimensions belong exclusively to CelineLayoutV50. V44 is
+        // called again by both V47 and V45 after HOME return; the former
+        // 455dp/53% write competed with V50's 320dp/40% layout listener,
+        // causing alternating native Surface sizes in proof #1974.
+        // Keep backdrop/camera work here, never mutate stage height.
     }
 
     private static void hideDiagnosticBadge(ViewGroup stage) {
