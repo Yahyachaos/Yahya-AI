@@ -369,6 +369,7 @@ final class CelineVideoCallV45 {
                             + " callGeneration=" + generation + " surfaceGeneration=" + frame.surface
                             + " renderGeneration=" + frame.render);
             ImageView cover = transitionCover;
+            if (Celine3DView.usesSoftwareRenderThread()) updateTimer();
             if (cover == null) {
                 scheduleListen(300L);
                 return;
@@ -791,14 +792,22 @@ final class CelineVideoCallV45 {
             } catch (Throwable ignored) {}
         }
 
+        // #1959 API29: root-window HWUI dequeueBuffer timeout preceded cover
+        // removal, while this 120 ms monitor repeatedly mutates identical text.
+        // Avoid needless emulator relayout/redraw, without changing speech logic
+        // or the visible elapsed-time value once the transition is revealed.
         void setCallStatus(String text) {
-            if (callStatus != null) callStatus.setText(text);
+            if (callStatus != null && (!Celine3DView.usesSoftwareRenderThread()
+                    || !text.contentEquals(callStatus.getText()))) callStatus.setText(text);
         }
 
         void updateTimer() {
             if (timer == null || callStartedAt <= 0) return;
+            if (Celine3DView.usesSoftwareRenderThread() && entryVisibilityPending
+                    && transitionCover != null) return;
             long seconds = Math.max(0L, (SystemClock.elapsedRealtime() - callStartedAt) / 1000L);
-            timer.setText(String.format(Locale.GERMANY, "%02d:%02d", seconds / 60L, seconds % 60L));
+            String text = String.format(Locale.GERMANY, "%02d:%02d", seconds / 60L, seconds % 60L);
+            if (!Celine3DView.usesSoftwareRenderThread() || !text.contentEquals(timer.getText())) timer.setText(text);
         }
 
         boolean isReadyState(String lower) {

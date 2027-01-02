@@ -105,7 +105,14 @@ public final class Celine3DView extends FrameLayout {
             "ranchu".equals(Build.HARDWARE) || "goldfish".equals(Build.HARDWARE);
     // API29 native trace #1951: endFrame preceded the first producer queue by 9.7 s.
     // Avoid competing HWUI readback before the native commit command has returned.
-    private static final boolean SOFTWARE_PRODUCER_FENCE = SOFTWARE_EMULATOR && Build.VERSION.SDK_INT == 29;
+    // API35 #1959: 35 NO_DATA results after Java endFrame; native trace had
+    // dequeueBuffer but no Filament queueBuffer before visibility failed.
+    // Use the existing nonblocking command-stream acknowledgement on API35 too.
+    // It is not presentation evidence; the original pixel deadline still applies.
+    private static final boolean SOFTWARE_PRODUCER_FENCE = SOFTWARE_EMULATOR
+            && (Build.VERSION.SDK_INT == 29 || Build.VERSION.SDK_INT == 35);
+    // Only API29 has measured redundant beginFrame contention during required copy.
+    private static final boolean SOFTWARE_API29_STARTUP_HOLD = SOFTWARE_EMULATOR && Build.VERSION.SDK_INT == 29;
     // Real v80->v83 Android #48: software ANGLE reports 31/55 GPU frames at
     // 4950 ms, 100% jank, and 12 null UiAutomator roots even though HOME
     // is visibly drawn. Avoid immediately re-queueing the next costly native
@@ -269,7 +276,7 @@ public final class Celine3DView extends FrameLayout {
     // required copy and stalled for 4776 ms. Isolate that competing admission,
     // not the first producer or its fence, and never wait on the owner/UI.
     private boolean holdSoftwareStartupSubmission() {
-        if (!SOFTWARE_PRODUCER_FENCE) return false;
+        if (!SOFTWARE_API29_STARTUP_HOLD) return false;
         CelineFrameReadinessV85.Frame frame = presentedFrame;
         if (!frameEpochCurrent(frame)
                 || !CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame, SystemClock.elapsedRealtime())) {
@@ -1357,7 +1364,7 @@ public final class Celine3DView extends FrameLayout {
         } catch (RuntimeException error) {
             return false;
         }
-        final boolean startupCopy = SOFTWARE_PRODUCER_FENCE && "visibility".equals(purpose)
+        final boolean startupCopy = SOFTWARE_API29_STARTUP_HOLD && "visibility".equals(purpose)
                 && softwareVisibleFrame != expected;
         final CelineApi29PixelCopyDispatchV85.Ticket ticket = startupCopy
                 ? CelineApi29PixelCopyDispatchV85.tryAcquire(expected, deadline)
