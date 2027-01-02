@@ -23,12 +23,31 @@ final class CelineApi29PixelCopyDispatchV85 {
     }
 
     static Ticket tryAcquire() {
-        Ticket ticket = new Ticket();
+        return tryAcquire(null, 0L);
+    }
+
+    // Only the first required API29 visibility copy of this exact submitted frame
+    // may defer further owner submissions. The existing pixel deadline is absolute.
+    static Ticket tryAcquire(Object startupFrame, long deadline) {
+        Ticket ticket = new Ticket(startupFrame, deadline);
         return ACTIVE.compareAndSet(null, ticket) ? ticket : null;
     }
 
+    static boolean holdsStartupFrame(Object frame, long now) {
+        Ticket ticket = ACTIVE.get();
+        return frame != null && ticket != null && ticket.startupFrame == frame
+                && now < ticket.startupDeadline;
+    }
+
     static final class Ticket {
+        private final Object startupFrame;
+        private final long startupDeadline;
         private boolean returned, claimed, completed;
+
+        Ticket(Object startupFrame, long startupDeadline) {
+            this.startupFrame = startupFrame;
+            this.startupDeadline = startupDeadline;
+        }
 
         synchronized boolean claimCallback() {
             if (claimed || ACTIVE.get() != this) return false;

@@ -16,6 +16,29 @@ public final class CelineApi29PixelCopyDispatchV85Test {
     CountDownLatch next=new CountDownLatch(1);boolean accepted=false;long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(2);
     while(!accepted&&System.nanoTime()<deadline){accepted=CelineApi29PixelCopyDispatchV85.submit(next::countDown);if(!accepted)Thread.sleep(10);}
     check(accepted&&next.await(2,TimeUnit.SECONDS)&&!staleRan.get(),"fresh later copy accepted, rejected stale copy never executes");
+    Object frame=new Object(), replacement=new Object();
+    check(!CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,100),"first producer progresses without a copy");
+    CelineApi29PixelCopyDispatchV85.Ticket optional=CelineApi29PixelCopyDispatchV85.tryAcquire();
+    check(optional!=null&&!CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,100),"optional copy never holds producer");
+    optional.abandonBeforeDispatch();
+    CelineApi29PixelCopyDispatchV85.Ticket startup=CelineApi29PixelCopyDispatchV85.tryAcquire(frame,200);
+    check(startup!=null&&CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,100),"required startup ticket holds same frame");
+    check(!CelineApi29PixelCopyDispatchV85.holdsStartupFrame(replacement,100),"replacement generation never held");
+    check(!CelineApi29PixelCopyDispatchV85.holdsStartupFrame(null,100),"no submitted frame never held");
+    check(!CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,200),"original deadline ends hold even if native copy is blocked");
+    check(CelineApi29PixelCopyDispatchV85.tryAcquire(replacement,300)==null,"hold expiry does not release native ticket");
+    check(startup.claimCallback(),"callback claimed once");
+    startup.callbackFinished();
+    check(CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,199),"callback alone does not release active native request");
+    startup.requestReturned();
+    check(!CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,199),"both completions release hold");
+    startup=CelineApi29PixelCopyDispatchV85.tryAcquire(frame,300);
+    startup.requestReturned();
+    check(CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,250),"native return alone does not release pending callback");
+    check(startup.claimCallback(),"return-first callback claimed");startup.callbackFinished();
+    check(!CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,250),"return-first callback releases hold");
+    startup=CelineApi29PixelCopyDispatchV85.tryAcquire(frame,300);startup.abandonBeforeDispatch();
+    check(!CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame,250),"rejected dispatch releases hold");
     System.out.println(checks+"/"+checks+" dispatch checks passed; no Android runtime assertion");
   }
 }

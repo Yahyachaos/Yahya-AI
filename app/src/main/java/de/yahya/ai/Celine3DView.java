@@ -142,6 +142,8 @@ public final class Celine3DView extends FrameLayout {
     private final CelineStartupPacingV85 softwareStartupPacing = new CelineStartupPacingV85();
     // Visibility is distinct from a submitted frame. Only a fresh successful PixelCopy sets this.
     private volatile CelineFrameReadinessV85.Frame softwareVisibleFrame;
+    // Owner-only diagnostic deduplication; never used as readiness evidence.
+    private CelineFrameReadinessV85.Frame softwareHeldStartupFrame;
     // Candidate-local: optional full-size captures must not compete with initial visibility.
     private volatile boolean initialVisibilityConfirmed;
     private final CelineNativeFrameTransactionV85 softwareNativeFrame =
@@ -263,6 +265,24 @@ public final class Celine3DView extends FrameLayout {
                 && chain != null && chain == swapChain;
     }
 
+    // API29 #1956: a redundant beginFrame entered 130 ms into the first
+    // required copy and stalled for 4776 ms. Isolate that competing admission,
+    // not the first producer or its fence, and never wait on the owner/UI.
+    private boolean holdSoftwareStartupSubmission() {
+        if (!SOFTWARE_PRODUCER_FENCE) return false;
+        CelineFrameReadinessV85.Frame frame = presentedFrame;
+        if (!frameEpochCurrent(frame)
+                || !CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame, SystemClock.elapsedRealtime())) {
+            return false;
+        }
+        if (softwareHeldStartupFrame != frame) {
+            softwareHeldStartupFrame = frame;
+            android.util.Log.i("Celine3D", "VIS-OWNER-HOLD surface=" + frame.surface
+                    + " render=" + frame.render + " at=" + SystemClock.elapsedRealtime());
+        }
+        return true;
+    }
+
     private void renderSoftwareFrame(final int serial) {
         if (!running || softwareRemovalRequested || serial != softwareRenderSerial) return;
         long nextGapMs = SOFTWARE_EMULATOR_FRAME_GAP_MS;
@@ -271,6 +291,10 @@ public final class Celine3DView extends FrameLayout {
                 final int surfaceSerial = softwareSurfaceSerial;
                 final SwapChain frameChain = swapChain;
                 if (!softwareFrameCurrent(serial, surfaceSerial, frameChain)) return;
+                if (holdSoftwareStartupSubmission()) {
+                    nextGapMs = 100L;
+                    return;
+                }
                 long frameNanos = System.nanoTime();
                 final boolean trace = softwareFrameTraceCount < 6;
                 final int attempt = trace ? ++softwareFrameTraceCount : 0;
@@ -283,6 +307,10 @@ public final class Celine3DView extends FrameLayout {
                 // Pose/camera work can outlive a UI generation. Never admit a
                 // new native frame for that expired generation.
                 if (!softwareFrameCurrent(serial, surfaceSerial, frameChain)) return;
+                if (holdSoftwareStartupSubmission()) {
+                    nextGapMs = 100L;
+                    return;
+                }
                 // Enter before the native call: even a throwing beginFrame is uncertain.
                 softwareNativeFrame.enterFrame(frameChain, surfaceSerial, serial);
                 final long beginStarted = SystemClock.elapsedRealtime();
@@ -1329,8 +1357,11 @@ public final class Celine3DView extends FrameLayout {
         } catch (RuntimeException error) {
             return false;
         }
-        final CelineApi29PixelCopyDispatchV85.Ticket ticket =
-                CelineApi29PixelCopyDispatchV85.tryAcquire();
+        final boolean startupCopy = SOFTWARE_PRODUCER_FENCE && "visibility".equals(purpose)
+                && softwareVisibleFrame != expected;
+        final CelineApi29PixelCopyDispatchV85.Ticket ticket = startupCopy
+                ? CelineApi29PixelCopyDispatchV85.tryAcquire(expected, deadline)
+                : CelineApi29PixelCopyDispatchV85.tryAcquire();
         if (ticket == null) return false;
         final int width = bitmap.getWidth(), height = bitmap.getHeight();
         final PixelCopy.OnPixelCopyFinishedListener completed = result -> {
