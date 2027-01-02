@@ -28,6 +28,9 @@ final class CelineApi29PixelCopyDispatchV85 {
         return submitted > 0L && submitted > lastRequested;
     }
 
+    // A prepared surface move waits for both request return and callback completion.
+    static boolean isIdle() { return ACTIVE.get() == null; }
+
     static Ticket tryAcquire() {
         return tryAcquire(null, 0L);
     }

@@ -610,6 +610,11 @@ public final class Celine3DView extends FrameLayout {
                 Celine3DDiagnostics.record(appContext, "REN-320", "Surface created", "valid=" + isSurfaceReady());
                 final int serial = ++softwareSurfaceSerial;
                 if (SOFTWARE_EMULATOR) {
+                    if (softwareRetirement.preparingMove()) {
+                        softwareSurfaceValid = false;
+                        recordSoftwareRetirementFailure(new IllegalStateException("Surface recreated during prepared move"));
+                        return;
+                    }
                     softwareRetirement.created();
                     softwareSurfaceValid = true;
                     queueSoftwareSurfaceWork(serial, () -> {
@@ -677,6 +682,14 @@ public final class Celine3DView extends FrameLayout {
                     softwareSurfaceValid = false;
                     presentedFrame = null;
                     if (softwareRemovalRequested) return; // permanent retirement already owns teardown
+                    if (softwareRetirement.consumePreparedDestruction()) {
+                        android.util.Log.i("Celine3D", "REN-RETIRE prepared destruction consumed surface=" + retired);
+                        return; // this exact old chain was already retired while its Surface was live
+                    }
+                    if (softwareRetirement.preparingMove()) {
+                        recordSoftwareRetirementFailure(new IllegalStateException("Surface destroyed before prepared retirement acknowledgement"));
+                        return;
+                    }
                     final CelineSurfaceRetirementV85.Request request = softwareRetirement.request(
                             retired, SystemClock.elapsedRealtime() + SOFTWARE_RETIREMENT_BUDGET_MS);
                     if (!softwareRenderHandler.post(() -> retireSoftwareSurface(request))) {
@@ -1055,6 +1068,28 @@ public final class Celine3DView extends FrameLayout {
     private void retireSoftwareSurface(CelineSurfaceRetirementV85.Request request) {
         if (softwareRemovalRequested || !softwareRetirement.isCurrent(request) || renderError != null) return;
         try {
+            if (request.expired(SystemClock.elapsedRealtime())) {
+                throw new IllegalStateException("Surface retirement deadline expired before native mutation");
+            }
+            if (softwareRetirement.isPreparedMove(request)) {
+                if (!softwareSurfaceValid || softwareSurfaceSerial != request.surface
+                        || engine == null || swapChain == null) {
+                    throw new IllegalStateException("Prepared old Surface no longer current");
+                }
+                // Do not race a previously admitted HWUI copy. The generation gate
+                // already excludes new frames and copies; both native request return
+                // and callback completion must precede owner retirement.
+                if (!CelineApi29PixelCopyDispatchV85.isIdle()) {
+                    if (!softwareRenderHandler.postDelayed(() -> retireSoftwareSurface(request), 70L)) {
+                        throw new IllegalStateException("Owner rejected prepared copy drain");
+                    }
+                    return;
+                }
+                softwareNativeFrame.requireIdle();
+                android.util.Log.i("Celine3D", "REN-RETIRE pre-move native start surface="
+                        + request.surface + " at=" + SystemClock.elapsedRealtime()
+                        + " deadline=" + request.deadline + " copyIdle=true");
+            }
             destroySwapChain();
             if (renderError != null || !softwareRetirement.isCurrent(request)) return;
             if (engine == null) {
@@ -1080,6 +1115,10 @@ public final class Celine3DView extends FrameLayout {
             }
             if (request.expired(SystemClock.elapsedRealtime())) {
                 throw new IllegalStateException("Surface retirement fence deadline expired");
+            }
+            if (softwareRetirement.isPreparedMove(request)
+                    && (!softwareSurfaceValid || softwareSurfaceSerial != request.surface)) {
+                throw new IllegalStateException("Prepared Surface invalidated before fence acknowledgement");
             }
             if (retirementFence.poll(request, true, producerDriver)) {
                 if (!softwareRenderHandler.postDelayed(() -> pollSoftwareRetirement(request), 70L)) {
@@ -1317,7 +1356,8 @@ public final class Celine3DView extends FrameLayout {
     }
 
     private boolean producerCopyAdmitted(CelineFrameReadinessV85.Frame frame) {
-        return !SOFTWARE_PRODUCER_FENCE || producerFence.canCopy(frame);
+        return (!SOFTWARE_EMULATOR || softwareRetirement.ready())
+                && (!SOFTWARE_PRODUCER_FENCE || producerFence.canCopy(frame));
     }
 
     // UI transition guard uses the same generation identity as visibility probes.
@@ -1704,6 +1744,10 @@ public final class Celine3DView extends FrameLayout {
 
     @Override protected void onDetachedFromWindow() {
         if (SOFTWARE_EMULATOR) {
+            // A spontaneous detach is not permission to complete a pending UI move.
+            if (softwareRetirement.preparingMove()) {
+                recordSoftwareRetirementFailure(new IllegalStateException("Detached before prepared move authorization"));
+            }
             // Invalidate immediately, even when SurfaceHolder destruction is deferred.
             softwareRetirement.invalidateAttachment();
             softwareSurfaceValid = false;
@@ -1721,6 +1765,66 @@ public final class Celine3DView extends FrameLayout {
     }
 
     boolean isStageReparenting() { return stageReparent.isActive(); }
+
+    // V45 invokes this while the old parent and Surface are still live. The
+    // existing 6720ms budget starts here, not after Android destroys the Surface.
+    // No UI wait, no GPU-presentation claim, no second native retirement on detach.
+    void prepareStageReparent(BooleanSupplier stillWanted, Runnable ready, Runnable failed) {
+        if (!SOFTWARE_EMULATOR) {
+            if (stillWanted.getAsBoolean()) ready.run();
+            else failed.run();
+            return;
+        }
+        if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+            throw new IllegalStateException("Stage preparation must run on UI thread");
+        }
+        if (!stillWanted.getAsBoolean() || !isAttachedToWindow() || !isSurfaceReady()
+                || !softwareSurfaceValid || swapChain == null || renderError != null
+                || softwareRemovalRequested) {
+            failed.run();
+            return;
+        }
+        final CelineSurfaceRetirementV85.Request request = softwareRetirement.prepareMove(
+                softwareSurfaceSerial, SystemClock.elapsedRealtime() + SOFTWARE_RETIREMENT_BUDGET_MS);
+        if (request == null) {
+            failed.run();
+            return;
+        }
+        final Handler ui = new Handler(android.os.Looper.getMainLooper());
+        android.util.Log.i("Celine3D", "REN-RETIRE pre-move requested surface=" + request.surface
+                + " deadline=" + request.deadline);
+        if (!softwareRenderHandler.post(() -> retireSoftwareSurface(request))) {
+            recordSoftwareRetirementFailure(new IllegalStateException("Owner rejected pre-move retirement"));
+            failed.run();
+            return;
+        }
+        watchPreparedStageMove(request, stillWanted, ready, failed, ui);
+    }
+
+    private void watchPreparedStageMove(CelineSurfaceRetirementV85.Request request,
+            BooleanSupplier stillWanted, Runnable ready, Runnable failed, Handler ui) {
+        final long now = SystemClock.elapsedRealtime();
+        if (!softwareRetirement.isPreparedMove(request) || !stillWanted.getAsBoolean()
+                || renderError != null || softwareRemovalRequested || request.expired(now)
+                || !isAttachedToWindow() || !isSurfaceReady() || !softwareSurfaceValid
+                || softwareSurfaceSerial != request.surface) {
+            if (softwareRetirement.isPreparedMove(request) && renderError == null) {
+                recordSoftwareRetirementFailure(new IllegalStateException("Prepared stage move canceled or deadline expired"));
+            }
+            failed.run();
+            return;
+        }
+        if (swapChain == null && softwareRetirement.authorizeMove(request, now)) {
+            android.util.Log.i("Celine3D", "REN-RETIRE pre-move authorized surface="
+                    + request.surface + " at=" + now + " nativeCommandsRetired=true");
+            ready.run();
+            return;
+        }
+        if (!ui.postDelayed(() -> watchPreparedStageMove(request, stillWanted, ready, failed, ui), 70L)) {
+            recordSoftwareRetirementFailure(new IllegalStateException("UI rejected prepared move observation"));
+            failed.run();
+        }
+    }
 
     void runStageReparent(Runnable move) {
         if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {

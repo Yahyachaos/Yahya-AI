@@ -70,7 +70,7 @@ final class CelineVideoCallV45 {
         Session session;
         synchronized (SESSIONS) { session = SESSIONS.get(activity); }
         return session != null && session.callActive
-                && (session.entryVisibilityPending || session.overlay == null || session.transitionCover != null);
+                && (session.entryVisibilityPending || session.endingCall || session.overlay == null || session.transitionCover != null);
     }
 
     static void onPaused(Activity activity) {
@@ -93,6 +93,8 @@ final class CelineVideoCallV45 {
 
         SpeechRecognizer recognizer;
         boolean callActive;
+        boolean entryPreparationPending;
+        boolean endingCall;
         boolean muted;
         boolean listening;
         boolean awaitingReply;
@@ -343,7 +345,24 @@ final class CelineVideoCallV45 {
         }
 
         void beginCallAfterTransitionCover() {
-            if (!callActive) return;
+            final long generation = callGeneration;
+            if (!currentEntry(generation) || entryPreparationPending) return;
+            entryPreparationPending = true;
+            prepareStageMove(() -> currentEntry(generation) && !paused && overlay == null
+                            && !activity.isFinishing() && !activity.isDestroyed(),
+                    () -> {
+                        entryPreparationPending = false;
+                        beginPreparedCall(generation);
+                    },
+                    () -> {
+                        if (!currentEntry(generation)) return;
+                        entryPreparationPending = false;
+                        abortCallBeforeOverlay("old Surface retirement not confirmed before CALL", true);
+                    });
+        }
+
+        void beginPreparedCall(long generation) {
+            if (!currentEntry(generation)) return;
             buildOverlay();
             reparentStageIntoCall();
             if (transitionCover != null) transitionCover.bringToFront();
@@ -355,7 +374,6 @@ final class CelineVideoCallV45 {
 
             main.removeCallbacks(monitor);
             main.post(monitor);
-            final long generation = callGeneration;
             main.postDelayed(() -> {
                 if (!currentEntry(generation)) return;
                 CelineVideoChatV44.ensure(activity, activity.getWindow().getDecorView());
@@ -366,7 +384,7 @@ final class CelineVideoCallV45 {
         }
 
         boolean currentEntry(long generation) {
-            return callActive && entryVisibilityPending && callGeneration == generation;
+            return callActive && !endingCall && entryVisibilityPending && callGeneration == generation;
         }
 
         void waitForStableCallStage(long generation, int lastWidth, int lastHeight, int stablePasses, int attempts) {
@@ -458,29 +476,33 @@ final class CelineVideoCallV45 {
         }
 
         void abortCallBeforeOverlay(String reason) {
+            abortCallBeforeOverlay(reason, false);
+        }
+
+        void abortCallBeforeOverlay(String reason, boolean retainCover) {
             callActive = false;
             entryVisibilityPending = false;
+            entryPreparationPending = false;
             callGeneration++;
             paused = false;
             Celine3DDiagnostics.record(activity, "V45-128", "CALL Start vor Overlay abgebrochen", reason);
-            clearTransitionCover();
-            Toast.makeText(activity, "Videochat konnte nicht sauber starten. Bitte erneut versuchen.", Toast.LENGTH_SHORT).show();
+            if (!retainCover) clearTransitionCover();
+            Toast.makeText(activity, retainCover ? "3D-Übergang nicht bestätigt. Bitte App neu starten."
+                    : "Videochat konnte nicht sauber starten. Bitte erneut versuchen.", Toast.LENGTH_SHORT).show();
         }
 
         void abortCallAfterOverlay(String reason) {
             Celine3DDiagnostics.record(activity, "V45-129", "CALL Übergang sicher abgebrochen", reason);
             Toast.makeText(activity, "Videochat wird sicher zurückgesetzt. Bitte erneut versuchen.", Toast.LENGTH_SHORT).show();
-            endCall();
-            final long endedGeneration = callGeneration;
-            Runnable clearEndedCover = () -> {
-                if (!callActive && callGeneration == endedGeneration) clearTransitionCover();
-            };
-            Celine3DView home = find3D(avatarStage);
-            if (home != null) {
-                home.verifyVisibleFrame(main, visible -> main.postDelayed(clearEndedCover, visible ? 120L : 650L));
-            } else {
-                main.postDelayed(clearEndedCover, 650L);
-            }
+            endCall(() -> {
+                final long endedGeneration = callGeneration;
+                Celine3DView home = find3D(avatarStage);
+                if (home != null) {
+                    home.verifyVisibleFrame(main, visible -> {
+                        if (visible && !callActive && callGeneration == endedGeneration) clearTransitionCover();
+                    });
+                }
+            });
         }
 
         void clearTransitionCover() {
@@ -628,6 +650,21 @@ final class CelineVideoCallV45 {
             });
         }
 
+        // Both directions prepare the live old Surface BEFORE the synchronous move.
+        private void prepareStageMove(java.util.function.BooleanSupplier wanted,
+                Runnable ready, Runnable failed) {
+            Celine3DView threeD = find3D(avatarStage);
+            if (threeD != null) {
+                threeD.prepareStageReparent(wanted, ready, failed);
+            } else if (Celine3DView.usesSoftwareRenderThread()) {
+                failed.run();
+            } else if (wanted.getAsBoolean()) {
+                ready.run();
+            } else {
+                failed.run();
+            }
+        }
+
         // Both directions use the same synchronous UI-owned reparent bracket.
         private void moveAvatarStage(Runnable move) {
             Celine3DView threeD = find3D(avatarStage);
@@ -679,12 +716,12 @@ final class CelineVideoCallV45 {
         }
 
         void scheduleListen(long delay) {
-            if (!callActive || paused || muted || awaitingReply) return;
+            if (!callActive || endingCall || entryPreparationPending || paused || muted || awaitingReply) return;
             main.postDelayed(this::startListeningNow, delay);
         }
 
         void startListeningNow() {
-            if (!callActive || paused || muted || awaitingReply || listening) return;
+            if (!callActive || endingCall || entryPreparationPending || paused || muted || awaitingReply || listening) return;
             ensureRecognizer();
             if (recognizer == null) return;
             String state = mainStatusText().toLowerCase(Locale.GERMANY);
@@ -724,7 +761,7 @@ final class CelineVideoCallV45 {
         }
 
         void resumeIfNeeded() {
-            if (!callActive) return;
+            if (!callActive || endingCall || entryPreparationPending) return;
             paused = false;
             main.postDelayed(() -> {
                 CelineVideoChatV44.ensure(activity, activity.getWindow().getDecorView());
@@ -740,12 +777,18 @@ final class CelineVideoCallV45 {
             listening = false;
         }
 
-        void endCall() {
-            if (!callActive) return;
-            callActive = false;
+        void endCall() { endCall(null); }
+
+        void endCall(Runnable afterReturn) {
+            if (!callActive || endingCall) return;
+            if (overlay == null) {
+                abortCallBeforeOverlay("CALL canceled before stage move", entryPreparationPending);
+                return;
+            }
+            endingCall = true;
             entryVisibilityPending = false;
-            callGeneration++;
-            paused = false;
+            final long generation = ++callGeneration;
+            paused = true;
             muted = false;
             awaitingReply = false;
             sawSpeaking = false;
@@ -754,6 +797,20 @@ final class CelineVideoCallV45 {
             stopCurrentSpeech();
             setAvatarState("IDLE");
 
+            prepareStageMove(() -> callActive && endingCall && callGeneration == generation
+                            && !activity.isFinishing() && !activity.isDestroyed(),
+                    () -> finishEndCall(generation, afterReturn),
+                    () -> {
+                        if (!callActive || !endingCall || callGeneration != generation) return;
+                        Celine3DDiagnostics.record(activity, "V45-129",
+                                "HOME Übergang vor Reparent abgebrochen", "old CALL Surface retirement unconfirmed");
+                        setCallStatus("3D-Übergang fehlgeschlagen. Bitte App neu starten.");
+                        Toast.makeText(activity, "Bitte App neu starten.", Toast.LENGTH_SHORT).show();
+                    });
+        }
+
+        void finishEndCall(long generation, Runnable afterReturn) {
+            if (!callActive || !endingCall || callGeneration != generation) return;
             moveAvatarStage(() -> {
                 if (avatarStage != null && avatarStage.getParent() instanceof ViewGroup) {
                     ((ViewGroup) avatarStage.getParent()).removeView(avatarStage);
@@ -773,12 +830,22 @@ final class CelineVideoCallV45 {
             timer = null;
             micButton = null;
 
+            callActive = false;
+            endingCall = false;
+            paused = false;
             Celine3DDiagnostics.record(activity, "V45-190", "Live-Videochat beendet", "UI und Mikrofon sauber freigegeben");
-            main.postDelayed(() -> CelineVideoChatV44.ensure(activity, activity.getWindow().getDecorView()), 350L);
+            main.postDelayed(() -> {
+                if (!callActive && callGeneration == generation) {
+                    CelineVideoChatV44.ensure(activity, activity.getWindow().getDecorView());
+                }
+            }, 350L);
+            if (afterReturn != null) afterReturn.run();
         }
 
         void destroy() {
             callActive = false;
+            endingCall = false;
+            entryPreparationPending = false;
             entryVisibilityPending = false;
             callGeneration++;
             main.removeCallbacks(monitor);
