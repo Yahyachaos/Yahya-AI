@@ -33,6 +33,24 @@ public final class CelineFrameReadinessV85Test {
         check(last.bind(frame, 25099) && last.sampleDeadline == 40099);
         check(last.takeSample(40098) && !last.takeSample(40099));
         check(!last.canAccept(frame, 40099));
+        // #1964: prevent extra owner admissions in the gap before the ticket.
+        CelineFrameReadinessV85.Probe first = new CelineFrameReadinessV85.Probe(100);
+        check(first.holdsBeforeFirstRequest(25099) && !first.holdsBeforeFirstRequest(25100));
+        check(first.bind(frame, 24000) && first.sampleDeadline == 39000);
+        check(first.holdsBeforeFirstRequest(38000));
+        check(first.takeSample(38000) && first.holdsBeforeFirstRequest(38001));
+        // A rejected dispatch has not admitted a ticket and must not drop the hold.
+        check(first.takeSample(38124) && first.holdsBeforeFirstRequest(38147));
+        first.firstRequestAdmitted();
+        check(!first.holdsBeforeFirstRequest(38326));
+        check(first.canAccept(frame, 38999) && !first.canAccept(frame, 39000));
+        check(first.takeSample(38500) && !first.holdsBeforeFirstRequest(38501));
+        check(first.finish() && !first.holdsBeforeFirstRequest(38502));
+        CelineFrameReadinessV85.Probe failed = new CelineFrameReadinessV85.Probe(100);
+        check(failed.finish() && !failed.holdsBeforeFirstRequest(101));
+        CelineFrameReadinessV85.Probe bounded = new CelineFrameReadinessV85.Probe(100);
+        check(bounded.bind(frame, 25099) && bounded.holdsBeforeFirstRequest(40098));
+        check(!bounded.holdsBeforeFirstRequest(40099) && !bounded.canAccept(frame, 40099));
         System.out.println("CelineFrameReadinessV85Test PASS " + checks + "/" + checks);
     }
 }

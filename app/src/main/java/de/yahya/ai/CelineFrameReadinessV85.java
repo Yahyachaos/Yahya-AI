@@ -22,13 +22,16 @@ final class CelineFrameReadinessV85 {
     static final class Probe {
         final long initDeadline, overallDeadline;
         long sampleDeadline;
-        Frame frame;
+        // The owner reads the pre-ticket admission window, never the UI's sample count.
+        private volatile long firstRequestDeadline;
+        volatile Frame frame;
         int remaining = MAX_SAMPLES;
         boolean terminal;
 
         Probe(long now) {
             initDeadline = now + INIT_MS;
             overallDeadline = initDeadline + SAMPLE_MS;
+            firstRequestDeadline = initDeadline;
         }
         boolean expired(long now) {
             return now >= (frame == null ? initDeadline : sampleDeadline);
@@ -37,6 +40,7 @@ final class CelineFrameReadinessV85 {
             if (terminal || frame != null || ready == null || expired(now)) return false;
             frame = ready;
             sampleDeadline = Math.min(overallDeadline, now + SAMPLE_MS);
+            firstRequestDeadline = sampleDeadline;
             return true;
         }
         boolean takeSample(long now) {
@@ -47,9 +51,16 @@ final class CelineFrameReadinessV85 {
         boolean canAccept(Frame current, long now) {
             return !terminal && frame != null && frame == current && !expired(now);
         }
+        boolean holdsBeforeFirstRequest(long now) {
+            return now < firstRequestDeadline;
+        }
+        void firstRequestAdmitted() {
+            firstRequestDeadline = 0L;
+        }
         boolean finish() {
             if (terminal) return false;
             terminal = true;
+            firstRequestDeadline = 0L;
             return true;
         }
     }

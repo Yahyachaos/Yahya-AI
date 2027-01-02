@@ -159,6 +159,8 @@ public final class Celine3DView extends FrameLayout {
     private volatile CelineFrameReadinessV85.Frame softwareVisibleFrame;
     // Owner-only diagnostic deduplication; never used as readiness evidence.
     private CelineFrameReadinessV85.Frame softwareHeldStartupFrame;
+    // The UI's active initial visibility probe is published before its first tick.
+    private volatile VisibilityProbe softwareStartupProbe;
     // Candidate-local: optional full-size captures must not compete with initial visibility.
     private volatile boolean initialVisibilityConfirmed;
     private final CelineNativeFrameTransactionV85 softwareNativeFrame =
@@ -286,14 +288,26 @@ public final class Celine3DView extends FrameLayout {
     private boolean holdSoftwareStartupSubmission() {
         if (!SOFTWARE_STARTUP_HOLD) return false;
         CelineFrameReadinessV85.Frame frame = presentedFrame;
-        if (!frameEpochCurrent(frame)
-                || !CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame, SystemClock.elapsedRealtime())) {
+        if (!frameEpochCurrent(frame)) return false;
+        final long now = SystemClock.elapsedRealtime();
+        final VisibilityProbe probe = softwareStartupProbe;
+        // #1964 API29: the next begin was already in flight before the copy ticket.
+        // Hold the submitted initial epoch while the first real copy is being
+        // admitted (including producer acknowledgement), not just after admission.
+        final CelineFrameReadinessV85.Frame bound = probe == null ? null : probe.state.frame;
+        final int probeRender = probe == null ? -1 : probe.attachedRender;
+        final boolean beforeFirstRequest = probe != null && softwareVisibleFrame != frame
+                && (probeRender == -1 || probeRender == frame.render)
+                && (bound == null || bound == frame)
+                && probe.state.holdsBeforeFirstRequest(now);
+        if (!beforeFirstRequest && !CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame, now)) {
             return false;
         }
         if (softwareHeldStartupFrame != frame) {
             softwareHeldStartupFrame = frame;
             android.util.Log.i("Celine3D", "VIS-OWNER-HOLD surface=" + frame.surface
-                    + " render=" + frame.render + " at=" + SystemClock.elapsedRealtime());
+                    + " render=" + frame.render + " at=" + now
+                    + " beforeFirstRequest=" + beforeFirstRequest);
         }
         return true;
     }
@@ -1224,7 +1238,9 @@ public final class Celine3DView extends FrameLayout {
                 "initMs=" + CelineFrameReadinessV85.INIT_MS + " samplingMs="
                         + CelineFrameReadinessV85.SAMPLE_MS + " actualSamplesMax="
                         + CelineFrameReadinessV85.MAX_SAMPLES);
-        new VisibilityProbe(handler, callback).run();
+        final VisibilityProbe probe = new VisibilityProbe(handler, callback);
+        if (SOFTWARE_STARTUP_HOLD) softwareStartupProbe = probe;
+        probe.run();
     }
 
     // UI-handler-owned state, no synchronous wait on the native render owner.
@@ -1235,7 +1251,7 @@ public final class Celine3DView extends FrameLayout {
         final VisibilityCallback callback;
         final CelineFrameReadinessV85.Probe state =
                 new CelineFrameReadinessV85.Probe(SystemClock.elapsedRealtime());
-        int attachedRender = -1;
+        volatile int attachedRender = -1;
         boolean inFlight;
         volatile boolean cancelled;
 
@@ -1252,6 +1268,7 @@ public final class Celine3DView extends FrameLayout {
         private void finish(boolean visible, String reason) {
             if (!state.finish()) return;
             cancelled = true;
+            if (softwareStartupProbe == this) softwareStartupProbe = null;
             if (visible) {
                 initialVisibilityConfirmed = true;
                 if (SOFTWARE_EMULATOR) softwareVisibleFrame = state.frame;
@@ -1349,6 +1366,11 @@ public final class Celine3DView extends FrameLayout {
                 inFlight = false;
                 sample.recycle();
                 if (state.remaining <= 0) finish(false, "pixel request attempts exhausted");
+            } else {
+                // Ticket ownership has already been acquired. The existing
+                // exact-frame ticket hold now takes over until the native copy
+                // returns and its callback completes (or the absolute deadline).
+                state.firstRequestAdmitted();
             }
         }
     }
