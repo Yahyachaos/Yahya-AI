@@ -57,6 +57,11 @@ on:
         description: 'Exact PR branch head to prove'
         required: true
         type: string
+      room_exact_baseline:
+        description: 'Pinned S25 native baseline diagnostic (API 29 + 35; not full room acceptance)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -65,6 +70,8 @@ permissions:
 # Expensive visual evidence is SHA-bound. Draft PRs stay cheap unless explicitly requested.
 # A PR-body token is the same bounded targeted-proof convention already used by Avatar Lab and
 # exists so connected agents without workflow-dispatch mutation access can still request one proof.
+# One-shot PR #121 synchronize from the frozen CI head requests the same pinned v85 baseline
+# as manual dispatch. The exact predecessor, same-repo branch, and PR number prevent repeats.
 concurrency:
   group: celine-real-proof-${{ github.event.pull_request.number || inputs.target_sha || github.ref }}
   cancel-in-progress: true
@@ -74,17 +81,65 @@ jobs:
     name: Real Celine HOME CALL identity lifecycle proof
     if: >-
       github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8') ||
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.body, '[run-real-candidate-proof]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      EXPECTED_EMULATOR_API: ${{ matrix.api-level }}
+      ROOM_EXACT_BASELINE: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8')) }}
+      CELINE_EXPECT_MEASURED_V85: ${{ (inputs.room_exact_baseline && inputs.target_sha == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8') || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: ${{ fromJSON((inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8')) && '[29,35]' || '[35]') }}
     steps:
       - name: Checkout exact proof head with Git LFS
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8') && 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8' || github.event.pull_request.head.sha }}
           fetch-depth: 0
           lfs: true
+
+      - name: Validate explicitly requested frozen Room checkout
+        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8'))
+        env:
+          REQUESTED_SHA: ${{ (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8') && 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8' || inputs.target_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$REQUESTED_SHA" = c6319a7d9be9f4bade17cb82af1d7ac86077e0b8
+          test "$(git rev-parse HEAD)" = "$REQUESTED_SHA"
+          test "$(bash ci/celine-runtime-fingerprint.sh HEAD)" = 1ecc24582fae77a0f54d5c9449d117aca2426f3dfc88ff7f0df028c16daa53e5
+
+      - name: Load v85 proof-only script from the pinned CI source revision
+        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8'))
+        env:
+          PROOF_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.workflow_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$CELINE_EXPECT_MEASURED_V85" = true
+          git show "${PROOF_SOURCE_SHA}:ci/celine-real-candidate-emulator-proof.sh" > ci/celine-real-candidate-emulator-proof.sh
+          bash -n ci/celine-real-candidate-emulator-proof.sh
+          git rev-parse "${PROOF_SOURCE_SHA}:ci/celine-real-candidate-emulator-proof.sh" | tee real-candidate-proof-script.blob
+          test "$(git hash-object ci/celine-real-candidate-emulator-proof.sh)" = "$(cat real-candidate-proof-script.blob)"
+          test "$(cat real-candidate-proof-script.blob)" = cc05ca23cdc6ec601aa18801da4f3829ecdd3be5
+          git show "${PROOF_SOURCE_SHA}:ci/celine_call_stage_proof.py" > ci/celine_call_stage_proof.py
+          git rev-parse "${PROOF_SOURCE_SHA}:ci/celine_call_stage_proof.py" | tee real-candidate-call-stage-proof.blob
+          test "$(git hash-object ci/celine_call_stage_proof.py)" = "$(cat real-candidate-call-stage-proof.blob)"
+          test "$(cat real-candidate-call-stage-proof.blob)" = dbd76c0c48ff4d88f0a947329539681ab499f4fa
+          git show "${PROOF_SOURCE_SHA}:ci/celine-camera-zoom-emulator-proof.sh" > ci/celine-camera-zoom-emulator-proof.sh
+          test "$(git hash-object ci/celine-camera-zoom-emulator-proof.sh)" = 9d940c2aeb42a0e0f9658c45516a3ec2aa862175
+          printf '%s\n' "9d940c2aeb42a0e0f9658c45516a3ec2aa862175 ci/celine-camera-zoom-emulator-proof.sh" >> real-candidate-zoom-proof-blobs.txt
+          git show "${PROOF_SOURCE_SHA}:ci/check-camera-zoom-range.py" > ci/check-camera-zoom-range.py
+          test "$(git hash-object ci/check-camera-zoom-range.py)" = c6a72352ba543a82578ccb582180636e33422f70
+          printf '%s\n' "c6a72352ba543a82578ccb582180636e33422f70 ci/check-camera-zoom-range.py" >> real-candidate-zoom-proof-blobs.txt
+          git show "${PROOF_SOURCE_SHA}:ci/test-camera-zoom-range.py" > ci/test-camera-zoom-range.py
+          test "$(git hash-object ci/test-camera-zoom-range.py)" = e86dd5e34e433cd3ba8eb86fc91c569c50fa221a
+          printf '%s\n' "e86dd5e34e433cd3ba8eb86fc91c569c50fa221a ci/test-camera-zoom-range.py" >> real-candidate-zoom-proof-blobs.txt
+          bash -n ci/celine-camera-zoom-emulator-proof.sh
 
       - name: Verify canonical Celine source
         run: bash ci/verify-celine-source.sh
@@ -93,6 +148,14 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Install pinned face measurement dependencies and reject negative fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --only-binary=:all: opencv-python-headless==4.13.0.92 numpy==2.3.5
+          python -c "import cv2,hashlib,pathlib; p=pathlib.Path(cv2.data.haarcascades); assert hashlib.sha256((p/'haarcascade_frontalface_default.xml').read_bytes()).hexdigest()=='0f7d4527844eb514d4a4948e822da90fbb16a34a0bbbbc6adc6498747a5aafb0'; assert hashlib.sha256((p/'haarcascade_eye.xml').read_bytes()).hexdigest()=='71cc64fc305a355dc60067880f6fbbd43dd155bd63ee3844661a1bda34b2fd8c'"
+          if [[ "$CELINE_EXPECT_MEASURED_V85" == true ]]; then python ci/test-camera-zoom-range.py; fi
 
       - name: Generate and structurally validate exact production candidate
         shell: bash
@@ -133,14 +196,16 @@ jobs:
           echo "candidate_sha256=$(sha256sum morph-proof/celine_v79_candidate.glb | awk '{print $1}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Locate exact runtime-fingerprint Android Build artifact
+        if: ${{ !(inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8')) }}
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_HEAD: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || github.event.pull_request.head.sha }}
+          PR_HEAD: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8') && 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8' || github.event.pull_request.head.sha }}
         shell: bash
         run: bash ci/celine-find-runtime-apk.sh
 
       - name: Download runtime-equivalent APK only
+        if: ${{ !(inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8')) }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.source.outputs.run_id }}
@@ -154,6 +219,25 @@ jobs:
           echo "runtime_fingerprint=${{ steps.source.outputs.runtime_fingerprint }}" | tee real-candidate-runtime-fingerprint.txt
           echo "android_build_run=${{ steps.source.outputs.run_id }}" | tee -a real-candidate-runtime-fingerprint.txt
           echo "android_build_sha=${{ steps.source.outputs.source_sha }}" | tee -a real-candidate-runtime-fingerprint.txt
+
+      - name: Obtain verified exact S25 baseline APK by immutable artifact ID
+        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8'))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          API_LEVEL: ${{ matrix.api-level }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ci-apk
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53334004690" | jq -e '.id == 53334004690 and .run_attempt == 1 and .head_sha == "c6319a7d9be9f4bade17cb82af1d7ac86077e0b8" and .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53334004690/artifacts?per_page=100" | jq -e '[.artifacts[] | select(.id == 18479827984 and .name == "yahya-ai-debug" and .expired == false and .digest == "sha256:3904117c4a663d93af48d1b7748511e858d73d01b25f9dd2709bcab2f9da1c90")] | length == 1' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18479827984/zip" > ci-apk/pinned.zip
+          echo "3904117c4a663d93af48d1b7748511e858d73d01b25f9dd2709bcab2f9da1c90  ci-apk/pinned.zip" | sha256sum -c -
+          test "$(unzip -Z1 ci-apk/pinned.zip)" = app-debug.apk
+          unzip -p ci-apk/pinned.zip app-debug.apk > ci-apk/app-debug.apk
+          echo "8b932054b72644bf3196eafac6c550fa5b0782ce4e50c43ad1b771da9f0a7bf7  ci-apk/app-debug.apk" | sha256sum -c -
+          sha256sum ci-apk/app-debug.apk | tee real-candidate-apk.sha256
+          printf '%s\n' "runtime_fingerprint=1ecc24582fae77a0f54d5c9449d117aca2426f3dfc88ff7f0df028c16daa53e5" "android_build_run=53334004690" "android_build_attempt=1" "android_build_sha=c6319a7d9be9f4bade17cb82af1d7ac86077e0b8" "debug_artifact_id=18479827984" "emulator_api=$API_LEVEL" "scope=ROOM_BASELINE_DIAGNOSTIC_NOT_FULL_VISUAL_ACCEPTANCE" > real-candidate-runtime-fingerprint.txt
 
       - name: Reuse runner-preinstalled Android SDK (setup-android v3 legacy tools fails)
         shell: bash
@@ -169,22 +253,129 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm || true
 
+      - name: Resolve API29 emulator host PulseAudio client dependency
+        if: env.CELINE_EXPECT_MEASURED_V85 == 'true' && env.EXPECTED_EMULATOR_API == '29'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p real-candidate-api29-host
+          if [[ "$(dpkg-query -W -f='${Status}' libpulse0 2>/dev/null || true)" != "install ok installed" ]]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libpulse0
+          fi
+          dpkg-query -W libpulse0 | tee real-candidate-api29-host/pulse-package.txt
+          ldconfig -p > real-candidate-api29-host/ldconfig.txt
+          grep -F 'libpulse.so.0' real-candidate-api29-host/ldconfig.txt
+          test -r /usr/lib/x86_64-linux-gnu/libpulse.so.0
+
       - name: Boot emulator and prove v79 facial runtime lifecycle, zoom and mandatory views
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 35
+          api-level: ${{ matrix.api-level }}
           arch: x86_64
           profile: pixel_2
           target: default
           disable-animations: true
-          emulator-options: -no-window -gpu angle_indirect -noaudio -no-boot-anim -camera-back none -camera-front none -no-metrics
-          script: timeout 300s bash -lc 'bash ci/celine-real-candidate-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb && bash ci/celine-camera-zoom-emulator-proof.sh && bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb'
+          pre-emulator-launch-script: >-
+            if [ "$CELINE_EXPECT_MEASURED_V85" = true ] && [ "$EXPECTED_EMULATOR_API" = 29 ]; then
+            set -eu;
+            mkdir -p real-candidate-api29-host;
+            rm -f real-candidate-api29-host/prelaunch.ok;
+            sha256sum "$ANDROID_HOME/emulator/emulator" | cut -d ' ' -f1 > real-candidate-api29-host/original-launcher.sha256;
+            "$ANDROID_HOME/emulator/emulator" -version > real-candidate-api29-host/backend-version.txt 2>&1;
+            "$ANDROID_HOME/emulator/emulator" -help-gpu > real-candidate-api29-host/backend-help.txt 2>&1;
+            test -s real-candidate-api29-host/backend-version.txt;
+            grep -Eq "(^|[^[:alnum:]_])swangle([^[:alnum:]_]|$)" real-candidate-api29-host/backend-help.txt;
+            bash ci/celine-api29-emulator-observer.sh install;
+            test -x "$ANDROID_HOME/emulator/emulator.celine-observed-real";
+            grep -Fxq '# CELINE_API29_OBSERVER_V1' "$ANDROID_HOME/emulator/emulator";
+            test "$(sha256sum "$ANDROID_HOME/emulator/emulator.celine-observed-real" | cut -d ' ' -f1)" = "$(cat real-candidate-api29-host/original-launcher.sha256)";
+            printf '%s\n' VERIFIED > real-candidate-api29-host/prelaunch.ok; fi
+          # Exact API29 host SIGSEGV under swiftshader; isolate one supported GLES backend change.
+          emulator-options: -no-window -gpu swangle -noaudio -no-boot-anim -camera-back none -camera-front none -no-metrics ${{ matrix.api-level == 29 && '-memory 4096' || '' }}
+          script: >-
+            timeout "$(if [ "$ROOM_EXACT_BASELINE" = true ]; then echo 1050s; else echo 300s; fi)" bash -lc 'set -euo pipefail;
+            if [[ "$ROOM_EXACT_BASELINE" == true ]]; then test "$(adb shell getprop ro.build.version.sdk | tr -d "\r")" = "$EXPECTED_EMULATOR_API"; fi;
+            if [[ "$CELINE_EXPECT_MEASURED_V85" == true && "$EXPECTED_EMULATOR_API" == 29 ]]; then
+            test "$(cat real-candidate-api29-host/prelaunch.ok)" = VERIFIED;
+            test -s real-candidate-api29-host/launch.json;
+            test -x "$ANDROID_HOME/emulator/emulator.celine-observed-real";
+            grep -Fxq "# CELINE_API29_OBSERVER_V1" "$ANDROID_HOME/emulator/emulator";
+            jq -e ".pid > 0 and (.started_unix | type == \"number\")" real-candidate-api29-host/launch.json >/dev/null;
+            fi;
+            lifecycle_rc=0;
+            timeout --kill-after=5s 300s bash ci/celine-real-candidate-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb || lifecycle_rc=$?;
+            if [[ "$ROOM_EXACT_BASELINE" == true ]]; then
+            verify_installed() {
+            local pkgpath;
+            rm -f ci-apk/installed-base.apk "$1" || return 1;
+            pkgpath="$(timeout 20s adb shell pm path de.yahya.ai | tr -d "\r")" || return 1;
+            [[ "$pkgpath" == package:*/base.apk ]] || return 1;
+            test "$(printf "%s\n" "$pkgpath" | wc -l)" -eq 1 || return 1;
+            timeout 30s adb pull "${pkgpath#package:}" ci-apk/installed-base.apk || return 1;
+            sha256sum ci-apk/installed-base.apk > "$1" || return 1;
+            echo "8b932054b72644bf3196eafac6c550fa5b0782ce4e50c43ad1b771da9f0a7bf7  ci-apk/installed-base.apk" | sha256sum -c - || return 1;
+            };
+            early_rc=0;
+            verify_installed room-baseline-installed-apk-after-lifecycle.sha256 || early_rc=$?;
+            printf "%s\n" "LIFECYCLE_RC=$lifecycle_rc" "EARLY_IDENTITY_RC=$early_rc" > real-candidate-stage-rcs.txt;
+            if (( lifecycle_rc != 0 )); then exit "$lifecycle_rc"; fi;
+            if (( early_rc != 0 )); then exit "$early_rc"; fi;
+            zoom_rc=0;
+            multiview_rc=NOT_RUN;
+            timeout --kill-after=5s 300s bash ci/celine-camera-zoom-emulator-proof.sh || zoom_rc=$?;
+            if (( zoom_rc == 0 )); then
+            multiview_rc=0;
+            timeout --kill-after=5s 300s bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb || multiview_rc=$?;
+            fi;
+            final_rc=0;
+            verify_installed room-baseline-installed-apk.sha256 || final_rc=$?;
+            printf "%s\n" "ZOOM_RC=$zoom_rc" "MULTIVIEW_RC=$multiview_rc" "FINAL_IDENTITY_RC=$final_rc" >> real-candidate-stage-rcs.txt;
+            if (( zoom_rc != 0 )); then exit "$zoom_rc"; fi;
+            if (( multiview_rc != 0 )); then exit "$multiview_rc"; fi;
+            if (( final_rc != 0 )); then exit "$final_rc"; fi;
+            else
+            if (( lifecycle_rc != 0 )); then exit "$lifecycle_rc"; fi;
+            timeout --kill-after=5s 300s bash ci/celine-camera-zoom-emulator-proof.sh;
+            timeout --kill-after=5s 300s bash ci/celine-v75-multiview-emulator-proof.sh ci-apk/app-debug.apk morph-proof/celine_v79_candidate.glb;
+            fi'
+
+      - name: Preserve API29 observer results and restore ephemeral SDK launcher
+        if: always()
+        shell: bash
+        run: |
+          if [ "$CELINE_EXPECT_MEASURED_V85" = true ] && [ "$EXPECTED_EMULATOR_API" = 29 ]; then
+            bash ci/celine-api29-emulator-observer.sh restore
+            test ! -e "$ANDROID_HOME/emulator/emulator.celine-observed-real"
+            if [ -s real-candidate-api29-host/original-launcher.sha256 ]; then
+              test "$(sha256sum "$ANDROID_HOME/emulator/emulator" | cut -d ' ' -f1)" = "$(cat real-candidate-api29-host/original-launcher.sha256)"
+            fi
+          fi
+
+      - name: Require captured S25 native baseline evidence (not a visual acceptance decision)
+        if: ${{ always() && (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8')) }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s\n' 'ROOM_VISUAL_ACCEPTANCE=UNVERIFIED' 'TOPVIEW=NOT_CAPTURED_BY_BASELINE' 'G2.3=PAUSED' > room-baseline-scope.txt
+          for name in real-candidate-home.png real-candidate-call.png real-candidate-home-return.png real-candidate-home.xml real-candidate-call.xml real-candidate-call-preback.xml real-candidate-home-return.xml real-candidate-logcat-final.txt real-candidate-apk.sha256 real-candidate-runtime-fingerprint.txt real-candidate-proof-script.blob real-candidate-call-stage-proof.blob room-baseline-installed-apk.sha256; do
+            test -s "$name" || { echo "Missing required baseline evidence: $name"; exit 1; }
+          done
+          # Marker presence is only a prerequisite for manual and independent numeric inspection.
+          for marker in ROOM-S25-READY-13 ROOM-S25-READY-MATRIX ROOM-S25-READY-MESH ROOM-S25-READY-BOUNDS ROOM-S25-SHELL-BOUNDS; do
+            grep -Fq "$marker" real-candidate-logcat-final.txt || { echo "Missing native evidence marker: $marker"; exit 1; }
+          done
+          grep -F 'ROOM-145' real-candidate-logcat-final.txt | grep -F 'Warmes Holzboden-PBR aktiv' >/dev/null
+          if grep -Eq 'ROOM-159|ROOM-199|Holzboden-Bindung FEHLER|FATAL EXCEPTION|SIGABRT' real-candidate-logcat-final.txt; then
+            echo "Native error evidence present"
+            exit 1
+          fi
 
       - name: Upload real candidate visual/identity/lifecycle evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: celine-real-candidate-render-evidence
+          name: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8')) && format('celine-s25-native-baseline-api-{0}', matrix.api-level) || 'celine-real-candidate-render-evidence' }}
           path: |
             morph-proof/v65-production-report.json
             morph-proof/v65-validation-report.json
@@ -199,6 +390,8 @@ jobs:
             morph-proof/v76-multiview/*.json
             real-candidate-apk.sha256
             real-candidate-runtime-fingerprint.txt
+            real-candidate-proof-script.blob
+            real-candidate-call-stage-proof.blob
             real-candidate-home.png
             real-candidate-call.png
             real-candidate-home-return.png
@@ -209,9 +402,13 @@ jobs:
             real-candidate-zoom-call-normal.png
             real-candidate-zoom-call-head.png
             real-candidate-zoom-call-face.png
+            real-candidate-zoom-call-*.png.stage
+            real-candidate-zoom-call-*.png.xml
+            real-candidate-zoom-proof-blobs.txt
             real-candidate-zoom-home-return.png
             real-candidate-zoom-home.xml
             real-candidate-zoom-call.xml
+            real-candidate-zoom-call-preback.xml
             real-candidate-zoom-home-return.xml
             real-candidate-front.png
             real-candidate-profile-right.png
@@ -221,6 +418,7 @@ jobs:
             real-candidate-face-close.png
             real-candidate-home.xml
             real-candidate-call.xml
+            real-candidate-call-preback.xml
             real-candidate-home-return.xml
             real-candidate-logcat-home.txt
             real-candidate-logcat-final.txt
@@ -228,5 +426,33 @@ jobs:
             real-candidate-multiview-logcat.txt
             real-candidate-logcat.txt
             real-candidate-prefs.xml
-          if-no-files-found: ignore
+            room-baseline-scope.txt
+            room-baseline-installed-apk.sha256
+            room-baseline-installed-apk-after-lifecycle.sha256
+            real-candidate-image-check-rcs.txt
+            real-candidate-stage-rcs.txt
+            real-candidate-api29-install.txt
+            real-candidate-api29-post-install-logcat.txt
+            real-candidate-api29-post-install-logcat.stderr
+            real-candidate-memory-v85.txt
+            real-candidate-api29-host/
+            real-candidate-api29-trace-status.txt
+            real-candidate-api29-gfx.atrace
+            real-candidate-api29-gfx.stderr
+            real-candidate-api29-surfaceflinger.txt
+            real-candidate-api29-surfaceflinger.stderr
+            real-candidate-api29-call-diagnostics/
+            real-candidate-api29-home-trace/
+            real-candidate-zoom-diagnostics/
+            real-candidate-api35-trace-status.txt
+            real-candidate-api35-gfx.atrace
+            real-candidate-api35-gfx.stderr
+            real-candidate-api35-surfaceflinger.txt
+            real-candidate-api35-surfaceflinger.stderr
+            real-candidate-camera-v85-*.log
+            real-candidate-camera-v85-frames.txt
+            real-candidate-zoom-call-101.png
+            real-candidate-zoom-call-100-restored.png
+            real-candidate-failure.png
+          if-no-files-found: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'c6319a7d9be9f4bade17cb82af1d7ac86077e0b8')) && 'error' || 'ignore' }}
           retention-days: 30

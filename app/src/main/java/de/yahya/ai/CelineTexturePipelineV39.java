@@ -127,7 +127,8 @@ final class CelineTexturePipelineV39 {
             byte[] source = readAll(original.isFile() ? original : working);
             Mode mode = getMode(context);
             byte[] prepared = source;
-            if (mode != Mode.A_ORIGINAL) {
+            boolean measuredSource = CelineMeasuredPresentationV85.matches(source);
+            if (!measuredSource && mode != Mode.A_ORIGINAL) {
                 prepared = CelineGlbMaterialRepair.repairIfNeeded(source);
             }
             writeAtomically(working, prepared);
@@ -138,6 +139,10 @@ final class CelineTexturePipelineV39 {
                     .commit();
 
             String structure = analyzeGlb(working);
+            if (measuredSource) {
+                Celine3DDiagnostics.record(context, "V85-102", "Gemessener Privatimport ohne Materialrewrite",
+                        "sha256=" + preparedSha + " originalPreserved=true");
+            }
             Celine3DDiagnostics.record(context, "V39-110", "Arbeitsmodell vorbereitet",
                     modeLabel(mode) + " · bytes=" + working.length() + " sha=" + shortSha(preparedSha) + " · " + structure);
             return modeLabel(mode) + " · " + structure;
@@ -153,6 +158,11 @@ final class CelineTexturePipelineV39 {
         Celine3DView threeD = find3D(root);
         if (threeD == null) return;
         Context context = root.getContext();
+        if (threeD.hasV85MeasuredModel()) {
+            // The measured semantic GLB already owns distinct authored textures.
+            // Legacy FORCE-C would overwrite every material with image zero.
+            return;
+        }
         Mode mode = getMode(context);
 
         try {

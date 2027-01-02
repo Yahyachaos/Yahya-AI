@@ -194,6 +194,8 @@ public final class CelineAvatarController implements SpeechAudioBus.Listener {
             refreshDiagnosticsBadge();
 
             candidate.verifyVisibleFrame(handler, visible -> {
+                // A duplicate callback for the adopted candidate must not tear it down.
+                if (!released && threeD == candidate) return;
                 if (released || pending3D != candidate) {
                     Celine3DDiagnostics.record(context, "CTL-398", "3D-Kandidat verworfen",
                             "released=" + released + " pendingMatch=" + (pending3D == candidate));
@@ -205,7 +207,7 @@ public final class CelineAvatarController implements SpeechAudioBus.Listener {
                 String reason = candidate.getRenderFailureReason();
                 Celine3DDiagnostics.record(context, "CTL-340", "Sichtbarkeitstest zurück",
                         "visible=" + visible + " rendererError=" + reason);
-                if (visible || reason == null) {
+                if (CelineAvatarVisibilityGate.accepts(visible, reason, candidate.isAttachedToWindow())) {
                     pending3D = null;
                     threeD = candidate;
                     using3D = true;
@@ -223,23 +225,24 @@ public final class CelineAvatarController implements SpeechAudioBus.Listener {
                     refreshDiagnosticsBadge();
 
                     Toast.makeText(avatar.getContext(),
-                            visible
-                                    ? "3D-Celine ist sichtbar geladen."
-                                    : "3D-Celine wurde geladen; Pixel-Test negativ, Renderer bleibt sichtbar.",
+                            "3D-Celine ist sichtbar geladen.",
                             Toast.LENGTH_LONG).show();
                 } else {
                     pending3D = null;
-                    removeCandidate(host, candidate);
                     using3D = false;
                     avatar.setVisibility(View.VISIBLE);
+                    avatar.bringToFront();
                     if (face != null) {
                         face.setVisibility(View.VISIBLE);
+                        face.bringToFront();
                         face.start();
                     }
-                    Celine3DDiagnostics.record(context, "CTL-399", "3D-RENDERER FEHLER – 2D aktiv", reason);
+                    removeCandidate(host, candidate);
+                    String failure = reason != null ? reason : "Kein bestätigter sichtbarer 3D-Frame";
+                    Celine3DDiagnostics.record(context, "CTL-399", "3D-RENDERER FEHLER – 2D aktiv", failure);
                     refreshDiagnosticsBadge();
                     Toast.makeText(avatar.getContext(),
-                            "3D-Rendererfehler: " + reason + " – 2D-Celine bleibt aktiv.",
+                            "3D-Rendererfehler: " + failure + " – 2D-Celine bleibt aktiv.",
                             Toast.LENGTH_LONG).show();
                 }
             });
@@ -262,8 +265,17 @@ public final class CelineAvatarController implements SpeechAudioBus.Listener {
     }
 
     private static void removeCandidate(ViewGroup host, Celine3DView candidate) {
-        try { candidate.stopRendering(); } catch (Throwable ignored) {}
-        try { host.removeView(candidate); } catch (Throwable ignored) {}
+        // On the software owner, hiding/removing first destroys the Surface
+        // while beginFrame may still be in flight (#1935). Keep the 2D fallback
+        // in front and defer actual removal until native retirement confirms.
+        candidate.retireRejectedCandidate(() -> {
+            candidate.setVisibility(View.GONE);
+            try {
+                if (candidate.getParent() instanceof ViewGroup) {
+                    ((ViewGroup) candidate.getParent()).removeView(candidate);
+                }
+            } catch (Throwable ignored) {}
+        });
     }
 
     public State getState() { return state; }

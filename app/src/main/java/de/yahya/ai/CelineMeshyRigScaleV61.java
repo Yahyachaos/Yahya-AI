@@ -31,9 +31,9 @@ final class CelineMeshyRigScaleV61 {
     // The effective Meshy source extent is ~1.753 m, matching the human scale in Refernzbild.png.
     // Keep the canonical rig/mesh untouched and normalize only its runtime presentation height.
     private static final float TARGET_HEIGHT = 1.75f;
-    private static final float ROOM_FLOOR_Y = -1.55f;
+    private static final float ROOM_FLOOR_Y = CelineRoomWorldContractV80.RUNTIME_OFFSET_Y;
     private static final float FLOOR_CLEARANCE_M = 0.002f;
-    private static final float CAMERA_TARGET_Z = -4.0f;
+    private static final float CAMERA_TARGET_Z = Celine3DView.S25_PRESENTATION_Z;
     private static final float MAX_TINY_BOUNDS = 0.25f;
     private static final float MIN_RIG_SCALE = 0.005f;
     private static final float MAX_RIG_SCALE = 0.050f;
@@ -178,6 +178,9 @@ final class CelineMeshyRigScaleV61 {
             return false;
         }
 
+        // Validate the authoritative S25 world (including the zero-height nav floor) before
+        // moving the production rig. Synthetic/non-production models have already returned.
+        CelineRoomWorldContractV80.load(activity);
         float correction = 1.0f / rigScale;
         float correctedExtent = maxExtent * correction;
         if (!(correctedExtent > 0.10f) || Float.isNaN(correctedExtent) || Float.isInfinite(correctedExtent)) {
@@ -205,6 +208,7 @@ final class CelineMeshyRigScaleV61 {
         Matrix.scaleM(scaleMatrix, 0, rootScale, rootScale, rootScale);
         Matrix.setIdentityM(centerAtTarget, 0);
         Matrix.translateM(centerAtTarget, 0, 0.0f, floorAlignedCenterY, CAMERA_TARGET_Z);
+        Matrix.rotateM(centerAtTarget, 0, Celine3DView.S25_PRESENTATION_YAW_DEG, 0.0f, 1.0f, 0.0f);
         Matrix.multiplyMM(temp, 0, scaleMatrix, 0, moveToOrigin, 0);
         Matrix.multiplyMM(transform, 0, centerAtTarget, 0, temp, 0);
 
@@ -216,7 +220,8 @@ final class CelineMeshyRigScaleV61 {
                 "rawExtent=" + maxExtent + " armatureScale=" + rigScale + " correction=" + correction+
                         " correctedExtent=" + correctedExtent + " rootScale=" + rootScale +
                         " targetHeight=" + TARGET_HEIGHT + " floorAlignedCenterY=" + floorAlignedCenterY+
-                        " floorY=" + ROOM_FLOOR_Y + " center=" + correctedCenterX + "," + correctedCenterY + "," + correctedCenterZ);
+                        " floorY=" + ROOM_FLOOR_Y + " center=" + correctedCenterX + "," + correctedCenterY + "," + correctedCenterZ
+                                + " presentationZ=" + CAMERA_TARGET_Z + " presentationYaw=" + Celine3DView.S25_PRESENTATION_YAW_DEG);
         return true;
     }
 

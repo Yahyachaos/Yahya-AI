@@ -100,6 +100,9 @@ final class CelineProductionPresenceV80 {
     private static final float ROOM_FLOOR_BLEND_PER_SECOND = 2.4f;
     private static final float TABLE_LEAN_BLEND_PER_SECOND = 2.2f;
     private static final float MAX_ROOM_FLOOR_CORRECTION_M = 0.65f;
+    // S25 anchors and contact/collision geometry are still unverified. A valid floor
+    // must not implicitly unlock the historical 9R route/contact graph.
+    private static final boolean S25_NAVIGATION_CALIBRATED = false;
 
     private static final WeakHashMap<Celine3DView, Mixer> MIXERS = new WeakHashMap<>();
 
@@ -250,6 +253,7 @@ final class CelineProductionPresenceV80 {
         final Animator animator;
         final int rootInstance;
         final float[] rootBase;
+        final boolean measuredStanding;
         final boolean probeModel;
         final Bone[] bones = new Bone[BONE_COUNT];
         final float[] angles = new float[BONE_COUNT * 3];
@@ -309,8 +313,9 @@ final class CelineProductionPresenceV80 {
         Mixer(Celine3DView view) throws Exception {
             this.view = view;
             Context context = view.getContext();
+            boolean scaled = false;
             if (context instanceof Activity) {
-                CelineMeshyRigScaleV61.repairImmediate((Activity) context, view);
+                scaled = CelineMeshyRigScaleV61.repairImmediate((Activity) context, view);
             }
             FilamentAsset asset = (FilamentAsset) field(view, "asset");
             transforms = (TransformManager) field(view, "transformManager");
@@ -327,6 +332,12 @@ final class CelineProductionPresenceV80 {
                 if (bones[i] != null) resolved++;
             }
 
+            measuredStanding = context instanceof MainActivity && view.hasV85MeasuredModel()
+                    && scaled && !probeModel && !S25_NAVIGATION_CALIBRATED
+                    && resolved == BONE_COUNT;
+            if (context instanceof MainActivity && view.hasV85MeasuredModel() && !measuredStanding) {
+                throw new IllegalStateException("Measured v85 source requires V61 and all production bones");
+            }
             CelineRoomWorldContractV80 world = CelineRoomWorldContractV80.load(context);
             roomNavigator = CelineRoomNavigatorV9R.load(context, world);
             talkAnchor = roomNavigator.anchor(TALK_ANCHOR);
@@ -335,6 +346,16 @@ final class CelineProductionPresenceV80 {
             roomFloorCorrectionY = resolveRoomFloorCorrectionY();
             walkingClip = CelineWalkingClipV9R.load(context);
             resetLocomotionQuats();
+            if (measuredStanding) {
+                view.enableV85StandingPresentation();
+                Celine3DDiagnostics.record(context, "V85-110", "Stationärer HOME/CALL Kandidat gebunden",
+                        "sourceSha256=" + CelineMeasuredPresentationV85.MEASURED_SHA256
+                                + " x=" + CelineMeasuredPresentationV85.ROOT_X
+                                + " z=" + CelineMeasuredPresentationV85.ROOT_Z
+                                + " soleLift=" + CelineMeasuredPresentationV85.SOLE_LIFT_M
+                                + " yaw=" + CelineMeasuredPresentationV85.YAW_DEG
+                                + " bindPoseMeasured=true nativeVisual=UNVERIFIED");
+            }
 
             Celine3DDiagnostics.record(context, "V80-400", "Central Production Presence gebunden",
                     "owner=CelineProductionPresenceV80 bones=" + resolved + "/" + BONE_COUNT
@@ -343,10 +364,12 @@ final class CelineProductionPresenceV80 {
                             + " face=CelineMorphRuntimeV62 PCM=v77"
                             + " block5SixJointArms=true fingerBones=false"
                             + " block6SocialGaze=true independentWriter=false"
-                            + " 9RNav=true walking=MeshyCanonical tableLean=true bedChain=true"
+                            + " 9RNav=" + S25_NAVIGATION_CALIBRATED
+                            + " walking=MeshyCanonical tableLean=" + S25_NAVIGATION_CALIBRATED
+                            + " bedChain=" + S25_NAVIGATION_CALIBRATED
                             + " probe=" + probeModel);
             Celine3DDiagnostics.record(context, "V80-470", "9R Floor-Root kalibriert",
-                    "floorY=" + talkAnchor.worldY
+                    "floorY=" + CelineRoomWorldContractV80.RUNTIME_OFFSET_Y
                             + " nominalSoleY=" + rootBase[13]
                             + " correctionY=" + roomFloorCorrectionY
                             + " scope=9R_room_root_only eased=true CALL=false");
@@ -354,7 +377,8 @@ final class CelineProductionPresenceV80 {
 
         private float resolveRoomFloorCorrectionY() {
             if (probeModel) return 0.0f;
-            float correction = talkAnchor.worldY - rootBase[13];
+            // The verified world floor is authoritative, not an uncalibrated legacy anchor.
+            float correction = CelineRoomWorldContractV80.RUNTIME_OFFSET_Y - rootBase[13];
             float localOriginCorrection = CelineRoomWorldContractV80.RUNTIME_OFFSET_Y;
             boolean alreadyRoomGrounded = Math.abs(correction) <= MAX_ROOM_FLOOR_CORRECTION_M;
             boolean localOriginModel = Math.abs(correction - localOriginCorrection)
@@ -363,7 +387,7 @@ final class CelineProductionPresenceV80 {
                     || correction > 0.0f
                     || (!alreadyRoomGrounded && !localOriginModel)) {
                 throw new IllegalStateException(
-                        "Ungültige 9R Floor-Kalibrierung: floor=" + talkAnchor.worldY
+                        "Ungültige 9R Floor-Kalibrierung: floor=" + CelineRoomWorldContractV80.RUNTIME_OFFSET_Y
                                 + " sole=" + rootBase[13] + " correction=" + correction
                                 + " localOriginCorrection=" + localOriginCorrection
                                 + " alreadyRoomGrounded=" + alreadyRoomGrounded
@@ -400,15 +424,21 @@ final class CelineProductionPresenceV80 {
             if (Math.abs(callBlend - targetBlend) < 0.001f) callBlend = targetBlend;
 
             double t = Math.max(0L, frameTimeNanos - motionStartNanos) * 1.0e-9;
-            updateHomeFrame(t);
-            consumePrivateRoomMarker(frameTimeNanos);
-            updateRoomLocomotion(deltaSeconds, callNow);
-            updateLocomotionPose();
+            if (!measuredStanding) {
+                updateHomeFrame(t);
+                consumePrivateRoomMarker(frameTimeNanos);
+                updateRoomLocomotion(deltaSeconds, callNow);
+                updateLocomotionPose();
+            } else {
+                // Both stages keep the measured sole support; no gait, bob,
+                // historic seated root, bed or table-lean offsets.
+                resetLocomotionQuats();
+            }
 
             Arrays.fill(angles, 0.0f);
             float home = 1.0f - callBlend;
             float call = callBlend;
-            if ((layerMask & LAYER_BASE) != 0) applyBaseLayer(home, call);
+            if (!measuredStanding && (layerMask & LAYER_BASE) != 0) applyBaseLayer(home, call);
             if ((layerMask & LAYER_POSTURE) != 0) applyPostureLayer(t, home, call);
             if ((layerMask & LAYER_CONVERSATION) != 0) {
                 applyConversationLayer(frameTimeNanos, home, call);
@@ -420,6 +450,13 @@ final class CelineProductionPresenceV80 {
                 socialGazeY = 0.0f;
             }
 
+            if (measuredStanding) {
+                // Preserve exact lower-body bind transforms after all pose layers.
+                for (int boneIndex : new int[]{HIPS, LEFT_UP_LEG, RIGHT_UP_LEG,
+                        LEFT_LEG, RIGHT_LEG, LEFT_FOOT, RIGHT_FOOT}) {
+                    Arrays.fill(angles, boneIndex * 3, boneIndex * 3 + 3, 0.0f);
+                }
+            }
             try {
                 transforms.openLocalTransformTransaction();
                 applyRoot(home, call);
@@ -433,17 +470,36 @@ final class CelineProductionPresenceV80 {
                 loggedCall = true;
                 Celine3DDiagnostics.record(view.getContext(), "V80-420",
                         "Central CALL Presence aktiv",
-                        "root/seat+posture+conversation+gaze+face · oneTransaction=true oneSkinUpdate=true");
+                        (measuredStanding ? "standingRoot" : "root/seat")
+                                + "+posture+conversation+gaze+face · oneTransaction=true oneSkinUpdate=true"
+                                + rootWorldDiagnostic());
             } else if (!callNow && !loggedHome) {
                 loggedHome = true;
                 Celine3DDiagnostics.record(view.getContext(), "V80-410",
                         "Central HOME Presence aktiv",
-                        "root/world+posture+conversation+gaze+face · oneTransaction=true oneSkinUpdate=true");
+                        "root/world+posture+conversation+gaze+face · oneTransaction=true oneSkinUpdate=true"
+                                + rootWorldDiagnostic());
             }
+        }
+
+        // Native root matrix translation (not the geometric mesh center), after the
+        // transform transaction and skin update. Record only the existing phase markers.
+        private String rootWorldDiagnostic() {
+            float[] world = transforms.getWorldTransform(rootInstance, new float[16]);
+            return " rootWorldXYZ=" + world[12] + "," + world[13] + "," + world[14]
+                    + " rootBaseZ=" + rootBase[14] + " roomMotion=" + roomMotion
+                    + " legacyTalkAnchorApplied=" + S25_NAVIGATION_CALIBRATED
+                    + " measuredStanding=" + measuredStanding;
         }
 
         boolean requestRoomAnchor(String anchorId) {
             String target = anchorId == null ? "" : anchorId.trim();
+            if (!S25_NAVIGATION_CALIBRATED) {
+                Celine3DDiagnostics.record(view.getContext(), "V80-476",
+                        "9R Room-Ziel abgelehnt",
+                        "target=" + target + " reason=S25_geometry_unverified");
+                return false;
+            }
             if (target.isEmpty() || roomNavigator.anchor(target) == null) {
                 Celine3DDiagnostics.record(view.getContext(), "V80-476",
                         "9R Room-Ziel abgelehnt", "target=" + target + " reason=unknown_anchor");
@@ -1100,7 +1156,26 @@ final class CelineProductionPresenceV80 {
         }
 
         private void applyRoot(float home, float call) {
-            boolean roomOwnsRoot = roomMotion != RoomMotion.AMBIENT;
+            if (measuredStanding) {
+                // V61 rootBase already centers/normalizes the exact model and
+                // rotates it 180 degrees. Rotate in WORLD space (not after
+                // the source-centering matrix), then place at measured X/Z.
+                float[] rotation = new float[16];
+                float[] rotated = new float[16];
+                float[] move = new float[16];
+                float[] out = new float[16];
+                Matrix.setRotateM(rotation, 0,
+                        CelineMeasuredPresentationV85.YAW_DEG - Celine3DView.S25_PRESENTATION_YAW_DEG,
+                        0.0f, 1.0f, 0.0f);
+                Matrix.multiplyMM(rotated, 0, rotation, 0, rootBase, 0);
+                Matrix.setIdentityM(move, 0);
+                Matrix.translateM(move, 0, CelineMeasuredPresentationV85.ROOT_X,
+                        CelineMeasuredPresentationV85.SOLE_LIFT_M, CelineMeasuredPresentationV85.ROOT_Z);
+                Matrix.multiplyMM(out, 0, move, 0, rotated, 0);
+                transforms.setTransform(rootInstance, out);
+                return;
+            }
+            boolean roomOwnsRoot = S25_NAVIGATION_CALIBRATED && roomMotion != RoomMotion.AMBIENT;
             float floorMix = smoothStep(roomFloorBlend);
             float bedActivity = bedPose.activity();
             float homeX = roomOwnsRoot ? roomX + bedPose.rootX() : homeFrame.x;
@@ -1113,11 +1188,16 @@ final class CelineProductionPresenceV80 {
             float roomFloorY = roomOwnsRoot
                     ? roomFloorCorrectionY * floorMix + bedPose.rootY() : 0.0f;
 
-            float x = (layerMask & LAYER_BASE) == 0 ? 0.0f : home * homeX;
+            // The uncalibrated historical talk anchor is not an AMBIENT placement.
+            // Apply local presentation motion in the same rotated world basis as V61
+            // and the camera; neither HOME nor CALL reintroduces the old anchor depth.
+            float axis = S25_NAVIGATION_CALIBRATED ? 1.0f : Celine3DView.S25_PRESENTATION_XZ_SIGN;
+            float homeAnchorZ = S25_NAVIGATION_CALIBRATED ? talkAnchor.localZ : 0.0f;
+            float x = (layerMask & LAYER_BASE) == 0 ? 0.0f : axis * home * homeX;
             float y = (layerMask & LAYER_BASE) == 0 ? 0.0f
                     : home * (homeBob + roomFloorY) + call * CALL_ROOT_DOWN;
             float z = (layerMask & LAYER_BASE) == 0 ? 0.0f
-                    : home * (homeZ + talkAnchor.localZ) + call * CALL_ROOT_FORWARD;
+                    : axis * (home * (homeZ + homeAnchorZ) + call * CALL_ROOT_FORWARD);
             float yaw = (layerMask & LAYER_BASE) == 0 ? 0.0f : home * homeYaw;
             float bedPitch = (layerMask & LAYER_BASE) == 0 ? 0.0f
                     : home * bedPose.rootPitch();

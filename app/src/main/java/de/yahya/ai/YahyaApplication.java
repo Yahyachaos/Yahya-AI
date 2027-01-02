@@ -21,7 +21,7 @@ public final class YahyaApplication extends Application implements Application.A
         String prepared = CelineTexturePipelineV39.prepareWorkingModel(activity);
         Celine3DDiagnostics.record(activity, "V49-001", "Produktionsquelle vorbereitet", "FORCE-C · " + prepared);
         String unlit = CelineTrueUnlitProbeV43.prepareWorkingModel(activity);
-        Celine3DDiagnostics.record(activity, "V49-002", "TRUE-UNLIT beibehalten", unlit);
+        Celine3DDiagnostics.record(activity, "V49-002", "Modell-Shading vorbereitet", unlit);
     }
 
     @Override public void onActivityCreated(Activity activity, Bundle state) {
