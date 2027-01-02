@@ -22,11 +22,17 @@ final class CelineApi29PixelCopyDispatchV85 {
         return Math.min(12000L, Math.max(320L, elapsedMs));
     }
 
+    // A successful submission is not pixel evidence. Avoid repeating optional
+    // HWUI copies of the same submitted buffer between slow emulator frames.
+    static boolean isFreshOptionalSubmission(long submitted, long lastRequested) {
+        return submitted > 0L && submitted > lastRequested;
+    }
+
     static Ticket tryAcquire() {
         return tryAcquire(null, 0L);
     }
 
-    // Only the first required API29 visibility copy of this exact submitted frame
+    // Only the first required emulator visibility copy of this exact submitted frame
     // may defer further owner submissions. The existing pixel deadline is absolute.
     static Ticket tryAcquire(Object startupFrame, long deadline) {
         Ticket ticket = new Ticket(startupFrame, deadline);

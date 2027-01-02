@@ -204,62 +204,127 @@ final class CelineVideoCallV45 {
             awaitingReply = false;
             sawSpeaking = false;
             callStartedAt = SystemClock.elapsedRealtime();
-            captureTransitionCover(3);
+            captureTransitionCover(callGeneration, 3);
         }
 
-        void captureTransitionCover(int remaining) {
-            if (!callActive) return;
-            ViewGroup content = activity.findViewById(android.R.id.content);
-            if (content == null || content.getWidth() <= 1 || content.getHeight() <= 1) {
-                if (remaining > 1) {
-                    main.postDelayed(() -> captureTransitionCover(remaining - 1), 90L);
-                } else {
-                    abortCallBeforeOverlay("HOME content not ready for transition capture");
-                }
+        boolean currentCoverSource(ViewGroup content, View windowDecor) {
+            return !activity.isFinishing() && !activity.isDestroyed() && !paused
+                    && content != null && windowDecor != null
+                    && activity.getWindow().peekDecorView() == windowDecor
+                    && activity.findViewById(android.R.id.content) == content
+                    && content.isAttachedToWindow() && windowDecor.isAttachedToWindow()
+                    && content.isLaidOut() && windowDecor.isLaidOut()
+                    && content.getWidth() > 1 && content.getHeight() > 1
+                    && windowDecor.getWidth() > 1 && windowDecor.getHeight() > 1
+                    && content.getWindowVisibility() == View.VISIBLE
+                    && content.getWindowToken() != null
+                    && content.getWindowToken().equals(windowDecor.getWindowToken())
+                    && content.getRootView() == windowDecor.getRootView();
+        }
+
+        void retryTransitionCover(long generation, int remaining, String reason, boolean requestDraw) {
+            if (!currentEntry(generation) || overlay != null) return;
+            if (remaining <= 1 || paused) {
+                abortCallBeforeOverlay(reason);
+                return;
+            }
+            // Android's Window PixelCopy requires an actual backing surface.
+            // If it is not ready, request a normal root draw; never synthesize
+            // a cover or assume a submitted draw is a valid surface.
+            View root = activity.getWindow().peekDecorView();
+            if (requestDraw && root != null && root.isAttachedToWindow()) {
+                root.postInvalidateOnAnimation();
+            }
+            if (!main.postDelayed(() -> captureTransitionCover(generation, remaining - 1), 90L)) {
+                abortCallBeforeOverlay("transition retry rejected: " + reason);
+            }
+        }
+
+        void captureTransitionCover(long generation, int remaining) {
+            if (!currentEntry(generation) || overlay != null) return;
+            final android.view.Window window = activity.getWindow();
+            final View windowDecor = window.peekDecorView();
+            final ViewGroup content = activity.findViewById(android.R.id.content);
+            if (!currentCoverSource(content, windowDecor)) {
+                retryTransitionCover(generation, remaining, "HOME window/content not ready", true);
                 return;
             }
 
+            // The previous Window path bypassed the process-wide native copy
+            // ticket. #1961 API29 showed repeated direct copies plus root HWUI
+            // dequeue failures before CALL. Serialize with those copies while
+            // retaining the original three attempts and 90 ms retry interval.
+            final boolean emulator = Celine3DView.usesSoftwareRenderThread();
+            final CelineApi29PixelCopyDispatchV85.Ticket ticket = emulator
+                    ? CelineApi29PixelCopyDispatchV85.tryAcquire() : null;
+            if (emulator && ticket == null) {
+                retryTransitionCover(generation, remaining, "HOME copy ticket busy", false);
+                return;
+            }
             int[] location = new int[2];
             content.getLocationInWindow(location);
-            Rect source = new Rect(location[0], location[1],
+            final Rect source = new Rect(location[0], location[1],
                     location[0] + content.getWidth(), location[1] + content.getHeight());
             final Bitmap bitmap;
             try {
                 bitmap = Bitmap.createBitmap(source.width(), source.height(), Bitmap.Config.ARGB_8888);
             } catch (Throwable e) {
+                if (ticket != null) ticket.abandonBeforeDispatch();
                 abortCallBeforeOverlay("transition bitmap allocation failed: " + e.getClass().getSimpleName());
                 return;
             }
 
+            final String sourceState = " generation=" + generation + " rect=" + source.toShortString()
+                    + " decor=" + windowDecor.getWidth() + "x" + windowDecor.getHeight()
+                    + " attached=" + content.isAttachedToWindow() + "/" + windowDecor.isAttachedToWindow()
+                    + " laidOut=" + content.isLaidOut() + "/" + windowDecor.isLaidOut()
+                    + " focus=" + windowDecor.hasWindowFocus()
+                    + " bitmapMutable=" + bitmap.isMutable() + " bitmapRecycled=" + bitmap.isRecycled();
             try {
-                traceCallInput("window-copy request remaining=" + remaining);
-                PixelCopy.request(activity.getWindow(), source, bitmap, result -> {
-                    traceCallInput("window-copy callback result=" + result + " remaining=" + remaining);
-                    if (!callActive) {
+                traceCallInput("window-copy request remaining=" + remaining + sourceState);
+                PixelCopy.request(window, source, bitmap, result -> {
+                    if (ticket != null && !ticket.claimCallback()) return;
+                    try {
+                        traceCallInput("window-copy callback result=" + result + " remaining=" + remaining
+                                + " generation=" + generation);
+                        if (!currentEntry(generation) || overlay != null) {
+                            bitmap.recycle();
+                            return;
+                        }
+                        if (result == PixelCopy.SUCCESS && currentCoverSource(content, windowDecor)) {
+                            installTransitionCover(content, bitmap);
+                            beginCallAfterTransitionCover();
+                            return;
+                        }
                         bitmap.recycle();
-                        return;
-                    }
-                    if (result == PixelCopy.SUCCESS) {
-                        installTransitionCover(content, bitmap);
-                        beginCallAfterTransitionCover();
-                        return;
-                    }
-                    bitmap.recycle();
-                    if (remaining > 1) {
-                        main.postDelayed(() -> captureTransitionCover(remaining - 1), 90L);
-                    } else {
-                        abortCallBeforeOverlay("PixelCopy failed result=" + result);
+                        retryTransitionCover(generation, remaining,
+                                "PixelCopy failed or source retired result=" + result, true);
+                    } finally {
+                        if (ticket != null) ticket.callbackFinished();
                     }
                 }, main);
                 traceCallInput("window-copy returned remaining=" + remaining);
-            } catch (Throwable e) {
-                traceCallInput("window-copy exception=" + e.getClass().getSimpleName());
-                bitmap.recycle();
-                if (remaining > 1) {
-                    main.postDelayed(() -> captureTransitionCover(remaining - 1), 90L);
-                } else {
-                    abortCallBeforeOverlay("PixelCopy exception=" + e.getClass().getSimpleName());
+            } catch (IllegalArgumentException invalidSource) {
+                // AOSP validates destination, decor and backing Surface before
+                // native copy admission. Keep the actual message/stack instead
+                // of guessing whether the Window surface or another input failed.
+                android.util.Log.w("Celine3D", "CALL-INPUT window-copy validation exception"
+                        + sourceState, invalidSource);
+                traceCallInput("window-copy exception=" + invalidSource.getClass().getSimpleName()
+                        + " message=" + invalidSource.getMessage());
+                if (ticket == null || ticket.claimCallback()) {
+                    try { bitmap.recycle(); }
+                    finally { if (ticket != null) ticket.callbackFinished(); }
                 }
+                retryTransitionCover(generation, remaining,
+                        "PixelCopy validation: " + invalidSource.getMessage(), true);
+            } catch (Throwable uncertain) {
+                // Unknown native submission state: do not recycle the bitmap
+                // or release a pending callback's ownership prematurely.
+                android.util.Log.w("Celine3D", "CALL-INPUT window-copy uncertain" + sourceState, uncertain);
+                abortCallBeforeOverlay("PixelCopy request uncertain: " + uncertain.getClass().getSimpleName());
+            } finally {
+                if (ticket != null) ticket.requestReturned();
             }
         }
 

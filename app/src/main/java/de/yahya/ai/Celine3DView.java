@@ -111,8 +111,11 @@ public final class Celine3DView extends FrameLayout {
     // It is not presentation evidence; the original pixel deadline still applies.
     private static final boolean SOFTWARE_PRODUCER_FENCE = SOFTWARE_EMULATOR
             && (Build.VERSION.SDK_INT == 29 || Build.VERSION.SDK_INT == 35);
-    // Only API29 has measured redundant beginFrame contention during required copy.
-    private static final boolean SOFTWARE_API29_STARTUP_HOLD = SOFTWARE_EMULATOR && Build.VERSION.SDK_INT == 29;
+    // #1961 API35 also submitted another native frame 19 ms after the
+    // required visibility copy began, while HWUI copySurfaceInto/driver link
+    // and the UI frame stalled. Use the existing exact-frame hold on both
+    // evidenced emulator APIs, never beyond the original sample deadline.
+    private static final boolean SOFTWARE_STARTUP_HOLD = SOFTWARE_PRODUCER_FENCE;
     // Real v80->v83 Android #48: software ANGLE reports 31/55 GPU frames at
     // 4950 ms, 100% jank, and 12 null UiAutomator roots even though HOME
     // is visibly drawn. Avoid immediately re-queueing the next costly native
@@ -146,6 +149,11 @@ public final class Celine3DView extends FrameLayout {
     private CelineFrameReadinessV85.Frame softwareCameraProofEpoch;
     private int softwareCameraGuardRenderables;
     private int softwareFrameTraceCount;
+    // Owner writes only after a current successful frame submission; UI reads
+    // to avoid repeated OPTIONAL copies between slow emulator submissions.
+    // Submission is not queued-buffer, presentation, or visibility evidence.
+    private volatile long softwareSubmittedFrameSequence;
+    private long lastOptionalCopySubmission = -1L;
     private final CelineStartupPacingV85 softwareStartupPacing = new CelineStartupPacingV85();
     // Visibility is distinct from a submitted frame. Only a fresh successful PixelCopy sets this.
     private volatile CelineFrameReadinessV85.Frame softwareVisibleFrame;
@@ -272,11 +280,11 @@ public final class Celine3DView extends FrameLayout {
                 && chain != null && chain == swapChain;
     }
 
-    // API29 #1956: a redundant beginFrame entered 130 ms into the first
-    // required copy and stalled for 4776 ms. Isolate that competing admission,
+    // API29 #1956 and API35 #1961: redundant native submissions overlapped
+    // the first required copy. Isolate that competing admission,
     // not the first producer or its fence, and never wait on the owner/UI.
     private boolean holdSoftwareStartupSubmission() {
-        if (!SOFTWARE_API29_STARTUP_HOLD) return false;
+        if (!SOFTWARE_STARTUP_HOLD) return false;
         CelineFrameReadinessV85.Frame frame = presentedFrame;
         if (!frameEpochCurrent(frame)
                 || !CelineApi29PixelCopyDispatchV85.holdsStartupFrame(frame, SystemClock.elapsedRealtime())) {
@@ -345,6 +353,9 @@ public final class Celine3DView extends FrameLayout {
                     if (trace) traceSoftwareFrame(attempt, "submitted-not-presented", started, serial);
                     if (eligibleAfterBegin && softwareFrameCurrent(serial, surfaceSerial, frameChain)) {
                         publishCompletedFrame(ready);
+                        if (ready != null && presentedFrame == ready && frameEpochCurrent(ready)) {
+                            ++softwareSubmittedFrameSequence;
+                        }
                         armSoftwareProducerFence(ready);
                         publishSoftwareCameraProof(ready, cameraProof);
                         if (!firstFrameLogged) {
@@ -1357,6 +1368,10 @@ public final class Celine3DView extends FrameLayout {
                                       PixelCopy.OnPixelCopyFinishedListener copied) {
         if (expected == null || currentReadyFrame() != expected || !producerCopyAdmitted(expected)
                 || !stillWanted.getAsBoolean() || SystemClock.elapsedRealtime() >= deadline) return false;
+        final boolean optional = SOFTWARE_EMULATOR && "periodic".equals(purpose);
+        final long submitted = softwareSubmittedFrameSequence;
+        if (optional && !CelineApi29PixelCopyDispatchV85.isFreshOptionalSubmission(
+                submitted, lastOptionalCopySubmission)) return false;
         final Surface source;
         try {
             source = surfaceView.getHolder().getSurface();
@@ -1364,7 +1379,7 @@ public final class Celine3DView extends FrameLayout {
         } catch (RuntimeException error) {
             return false;
         }
-        final boolean startupCopy = SOFTWARE_API29_STARTUP_HOLD && "visibility".equals(purpose)
+        final boolean startupCopy = SOFTWARE_STARTUP_HOLD && "visibility".equals(purpose)
                 && softwareVisibleFrame != expected;
         final CelineApi29PixelCopyDispatchV85.Ticket ticket = startupCopy
                 ? CelineApi29PixelCopyDispatchV85.tryAcquire(expected, deadline)
@@ -1426,6 +1441,7 @@ public final class Celine3DView extends FrameLayout {
                 ticket.abandonBeforeDispatch();
                 return false;
             }
+            if (optional) lastOptionalCopySubmission = submitted;
         } else {
             // Keep the existing physical-device caller path; share admission.
             request.run();
