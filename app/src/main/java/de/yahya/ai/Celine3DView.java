@@ -174,6 +174,13 @@ public final class Celine3DView extends FrameLayout {
             new CelineNativeFrameTransactionV85();
     private volatile Engine engine;
     private final CelineProducerFenceV85<Fence> producerFence = new CelineProducerFenceV85<>();
+    // #1976: after the first epoch acknowledgement, several subsequent HOME
+    // frames were submitted while native swaps were still outstanding. Bound
+    // every accepted software frame, not just the first visibility epoch.
+    private final CelineSoftwareFrameBackpressureV85<Fence> softwareFrameBackpressure =
+            new CelineSoftwareFrameBackpressureV85<>();
+    private long softwareCommandSubmissionSequence;
+    private long softwareCommandSubmittedAt;
     // Separate fence: startup buffer admission must not overwrite retirement acknowledgement.
     private final CelineProducerFenceV85<Fence> retirementFence = new CelineProducerFenceV85<>();
     private final CelineProducerFenceV85.Driver<Fence> producerDriver =
@@ -365,6 +372,13 @@ public final class Celine3DView extends FrameLayout {
                 final int surfaceSerial = softwareSurfaceSerial;
                 final SwapChain frameChain = swapChain;
                 if (!softwareFrameCurrent(serial, surfaceSerial, frameChain)) return;
+                // Do not enqueue more pose/camera/render work behind an
+                // unacknowledged frame. Poll on the owner, never the UI.
+                // The normal gap still follows each successful submission.
+                if (!softwareFrameCommandsDrained()) {
+                    nextGapMs = 100L;
+                    return;
+                }
                 if (holdSoftwareStartupSubmission()) {
                     nextGapMs = 100L;
                     return;
@@ -410,6 +424,15 @@ public final class Celine3DView extends FrameLayout {
                     if (trace) traceSoftwareFrame(attempt, "render-return", started, serial);
                     renderer.endFrame();
                     softwareNativeFrame.closeFrame(frameChain, surfaceSerial, serial);
+                    // Even an accepted frame invalidated during beginFrame was
+                    // actually submitted; its commands must not be forgotten.
+                    if (SOFTWARE_PRODUCER_FENCE) {
+                        softwareFrameBackpressure.submitted(producerDriver);
+                        softwareCommandSubmittedAt = SystemClock.elapsedRealtime();
+                        android.util.Log.i("Celine3D", "REN-SW-COMMAND submitted="
+                                + (++softwareCommandSubmissionSequence) + " surface=" + surfaceSerial
+                                + " render=" + serial + " at=" + softwareCommandSubmittedAt);
+                    }
                     if (trace) traceSoftwareFrame(attempt, "submitted-not-presented", started, serial);
                     if (eligibleAfterBegin && softwareFrameCurrent(serial, surfaceSerial, frameChain)) {
                         publishCompletedFrame(ready);
@@ -1105,6 +1128,19 @@ public final class Celine3DView extends FrameLayout {
                 && softwareSurfaceValid && renderError == null) operation.run();
     }
 
+    // Independent of the startup producer/visibility fence and the required
+    // post-destroy retirement fence. CPU command completion is not GPU pixels.
+    private boolean softwareFrameCommandsDrained() {
+        if (!SOFTWARE_PRODUCER_FENCE || !softwareFrameBackpressure.pending()) return true;
+        softwareNativeFrame.requireIdle();
+        if (!softwareFrameBackpressure.drained(producerDriver)) return false;
+        long now = SystemClock.elapsedRealtime();
+        android.util.Log.i("Celine3D", "REN-SW-COMMAND completed=" + softwareCommandSubmissionSequence
+                + " at=" + now + " elapsedMs=" + (now - softwareCommandSubmittedAt)
+                + " composedDisplayVerified=false");
+        return true;
+    }
+
     private void retireSoftwareSurface(CelineSurfaceRetirementV85.Request request) {
         if (softwareRemovalRequested || !softwareRetirement.isCurrent(request) || renderError != null) return;
         try {
@@ -1126,6 +1162,17 @@ public final class Celine3DView extends FrameLayout {
                     return;
                 }
                 softwareNativeFrame.requireIdle();
+                // Retain the old Surface while the last admitted frame drains.
+                // The request deadline was fixed by the UI before posting;
+                // each retry rechecks it and never grants another budget.
+                if (!softwareFrameCommandsDrained()) {
+                    traceRetirementPhase(request, "frameCommandDrain.waiting");
+                    if (!softwareRenderHandler.postDelayed(() -> retireSoftwareSurface(request), 70L)) {
+                        throw new IllegalStateException("Owner rejected prepared frame command drain");
+                    }
+                    return;
+                }
+                traceRetirementPhase(request, "frameCommandDrain.complete");
                 android.util.Log.i("Celine3D", "REN-RETIRE pre-move native start surface="
                         + request.surface + " at=" + SystemClock.elapsedRealtime()
                         + " deadline=" + request.deadline + " copyIdle=true");
@@ -1219,6 +1266,9 @@ public final class Celine3DView extends FrameLayout {
         try {
             if (SOFTWARE_EMULATOR) softwareNativeFrame.requireIdle();
             if (SOFTWARE_PRODUCER_FENCE) {
+                // OS-driven destruction cannot retain a Surface as a prepared
+                // move can. Discard its pacing ticket, NOT the retirement proof.
+                softwareFrameBackpressure.discardForRetirement(producerDriver);
                 traceRetirementPhase(request, "producerFence.retire.begin");
                 producerFence.retire(producerDriver);
                 traceRetirementPhase(request, "producerFence.retire.end");
@@ -1775,7 +1825,10 @@ public final class Celine3DView extends FrameLayout {
                 // A flush cannot prove that a throwing begin/render/end closed a frame.
                 // Quarantine the owner/chain instead of a blind retry or UI wait.
                 softwareNativeFrame.beginRetirementMutation();
-                if (SOFTWARE_PRODUCER_FENCE) producerFence.retire(producerDriver);
+                if (SOFTWARE_PRODUCER_FENCE) {
+                    softwareFrameBackpressure.discardForRetirement(producerDriver);
+                    producerFence.retire(producerDriver);
+                }
                 retirementFence.retire(producerDriver);
                 if (swapChain != null) {
                     engine.destroySwapChain(swapChain);
