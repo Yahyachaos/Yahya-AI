@@ -81,40 +81,40 @@ jobs:
     name: Real Celine HOME CALL identity lifecycle proof
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f') ||
+      (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb') ||
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.body, '[run-real-candidate-proof]')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       EXPECTED_EMULATOR_API: ${{ matrix.api-level }}
-      ROOM_EXACT_BASELINE: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f')) }}
-      CELINE_EXPECT_MEASURED_V85: ${{ (inputs.room_exact_baseline && inputs.target_sha == 'be5b9e19876e973fa03420529e2f42ce87bb8e0b') || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f') }}
+      ROOM_EXACT_BASELINE: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb')) }}
+      CELINE_EXPECT_MEASURED_V85: ${{ (inputs.room_exact_baseline && inputs.target_sha == 'b92fc93717d06a068ccec78677a96aeb45e211fb') || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb') }}
     strategy:
       fail-fast: false
       matrix:
-        api-level: ${{ fromJSON((inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f')) && '[29,35]' || '[35]') }}
+        api-level: ${{ fromJSON((inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb')) && '[29,35]' || '[35]') }}
     steps:
       - name: Checkout exact proof head with Git LFS
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f') && 'be5b9e19876e973fa03420529e2f42ce87bb8e0b' || github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb') && 'b92fc93717d06a068ccec78677a96aeb45e211fb' || github.event.pull_request.head.sha }}
           fetch-depth: 0
           lfs: true
 
       - name: Validate explicitly requested frozen Room checkout
-        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f'))
+        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb'))
         env:
-          REQUESTED_SHA: ${{ (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f') && 'be5b9e19876e973fa03420529e2f42ce87bb8e0b' || inputs.target_sha }}
+          REQUESTED_SHA: ${{ (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb') && 'b92fc93717d06a068ccec78677a96aeb45e211fb' || inputs.target_sha }}
         shell: bash
         run: |
           set -euo pipefail
-          test "$REQUESTED_SHA" = be5b9e19876e973fa03420529e2f42ce87bb8e0b
+          test "$REQUESTED_SHA" = b92fc93717d06a068ccec78677a96aeb45e211fb
           test "$(git rev-parse HEAD)" = "$REQUESTED_SHA"
-          test "$(bash ci/celine-runtime-fingerprint.sh HEAD)" = 2c8267d713c4be8de488189bf3f57fbd9c21a0164b543f80e6209b252b3eb03e
+          test "$(bash ci/celine-runtime-fingerprint.sh HEAD)" = bd0db68f420acc6807f17b8f543f958c8f6fd8af4e884dfc3ed6837028a83fbb
 
       - name: Load v85 proof-only script from the pinned CI source revision
-        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f'))
+        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb'))
         env:
           PROOF_SOURCE_SHA: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.workflow_sha }}
         shell: bash
@@ -196,16 +196,16 @@ jobs:
           echo "candidate_sha256=$(sha256sum morph-proof/celine_v79_candidate.glb | awk '{print $1}')" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Locate exact runtime-fingerprint Android Build artifact
-        if: ${{ !(inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f')) }}
+        if: ${{ !(inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb')) }}
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_HEAD: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f') && 'be5b9e19876e973fa03420529e2f42ce87bb8e0b' || github.event.pull_request.head.sha }}
+          PR_HEAD: ${{ github.event_name == 'workflow_dispatch' && inputs.target_sha || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb') && 'b92fc93717d06a068ccec78677a96aeb45e211fb' || github.event.pull_request.head.sha }}
         shell: bash
         run: bash ci/celine-find-runtime-apk.sh
 
       - name: Download runtime-equivalent APK only
-        if: ${{ !(inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f')) }}
+        if: ${{ !(inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb')) }}
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ steps.source.outputs.run_id }}
@@ -221,7 +221,7 @@ jobs:
           echo "android_build_sha=${{ steps.source.outputs.source_sha }}" | tee -a real-candidate-runtime-fingerprint.txt
 
       - name: Obtain verified exact S25 baseline APK by immutable artifact ID
-        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f'))
+        if: (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb'))
         env:
           GH_TOKEN: ${{ github.token }}
           API_LEVEL: ${{ matrix.api-level }}
@@ -229,15 +229,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p ci-apk
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53256585543" | jq -e '.id == 53256585543 and .run_attempt == 1 and .head_sha == "be5b9e19876e973fa03420529e2f42ce87bb8e0b" and .status == "completed" and .conclusion == "success"' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53256585543/artifacts?per_page=100" | jq -e '[.artifacts[] | select(.id == 18449446451 and .name == "yahya-ai-debug" and .expired == false and .digest == "sha256:6dd8133b8b5a9a427c508461ba22fa0b90f13d337b6fdc9ed10b3430c4e96b19")] | length == 1' >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18449446451/zip" > ci-apk/pinned.zip
-          echo "6dd8133b8b5a9a427c508461ba22fa0b90f13d337b6fdc9ed10b3430c4e96b19  ci-apk/pinned.zip" | sha256sum -c -
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53274776461" | jq -e '.id == 53274776461 and .run_attempt == 1 and .head_sha == "b92fc93717d06a068ccec78677a96aeb45e211fb" and .status == "completed" and .conclusion == "success"' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/53274776461/artifacts?per_page=100" | jq -e '[.artifacts[] | select(.id == 18455967958 and .name == "yahya-ai-debug" and .expired == false and .digest == "sha256:fcca2bb8f693d11f197db761770e80dc74687f6b8fc911e71b9e04bd99b0510f")] | length == 1' >/dev/null
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/18455967958/zip" > ci-apk/pinned.zip
+          echo "fcca2bb8f693d11f197db761770e80dc74687f6b8fc911e71b9e04bd99b0510f  ci-apk/pinned.zip" | sha256sum -c -
           test "$(unzip -Z1 ci-apk/pinned.zip)" = app-debug.apk
           unzip -p ci-apk/pinned.zip app-debug.apk > ci-apk/app-debug.apk
-          echo "b44beb49404797f2099df398d21a81237f62fd8454bf7dd5934ec8f1a463eda0  ci-apk/app-debug.apk" | sha256sum -c -
+          echo "7eada119df45edf9acf1436a5122b5eb777b7717ff9c0b5f6880bcaeac769313  ci-apk/app-debug.apk" | sha256sum -c -
           sha256sum ci-apk/app-debug.apk | tee real-candidate-apk.sha256
-          printf '%s\n' "runtime_fingerprint=2c8267d713c4be8de488189bf3f57fbd9c21a0164b543f80e6209b252b3eb03e" "android_build_run=53256585543" "android_build_attempt=1" "android_build_sha=be5b9e19876e973fa03420529e2f42ce87bb8e0b" "debug_artifact_id=18449446451" "emulator_api=$API_LEVEL" "scope=ROOM_BASELINE_DIAGNOSTIC_NOT_FULL_VISUAL_ACCEPTANCE" > real-candidate-runtime-fingerprint.txt
+          printf '%s\n' "runtime_fingerprint=bd0db68f420acc6807f17b8f543f958c8f6fd8af4e884dfc3ed6837028a83fbb" "android_build_run=53274776461" "android_build_attempt=1" "android_build_sha=b92fc93717d06a068ccec78677a96aeb45e211fb" "debug_artifact_id=18455967958" "emulator_api=$API_LEVEL" "scope=ROOM_BASELINE_DIAGNOSTIC_NOT_FULL_VISUAL_ACCEPTANCE" > real-candidate-runtime-fingerprint.txt
 
       - name: Reuse runner-preinstalled Android SDK (setup-android v3 legacy tools fails)
         shell: bash
@@ -314,7 +314,7 @@ jobs:
             test "$(printf "%s\n" "$pkgpath" | wc -l)" -eq 1 || return 1;
             timeout 30s adb pull "${pkgpath#package:}" ci-apk/installed-base.apk || return 1;
             sha256sum ci-apk/installed-base.apk > "$1" || return 1;
-            echo "b44beb49404797f2099df398d21a81237f62fd8454bf7dd5934ec8f1a463eda0  ci-apk/installed-base.apk" | sha256sum -c - || return 1;
+            echo "7eada119df45edf9acf1436a5122b5eb777b7717ff9c0b5f6880bcaeac769313  ci-apk/installed-base.apk" | sha256sum -c - || return 1;
             };
             early_rc=0;
             verify_installed room-baseline-installed-apk-after-lifecycle.sha256 || early_rc=$?;
@@ -353,7 +353,7 @@ jobs:
           fi
 
       - name: Require captured S25 native baseline evidence (not a visual acceptance decision)
-        if: ${{ always() && (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f')) }}
+        if: ${{ always() && (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb')) }}
         shell: bash
         run: |
           set -euo pipefail
@@ -375,7 +375,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f')) && format('celine-s25-native-baseline-api-{0}', matrix.api-level) || 'celine-real-candidate-render-evidence' }}
+          name: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb')) && format('celine-s25-native-baseline-api-{0}', matrix.api-level) || 'celine-real-candidate-render-evidence' }}
           path: |
             morph-proof/v65-production-report.json
             morph-proof/v65-validation-report.json
@@ -454,5 +454,5 @@ jobs:
             real-candidate-zoom-call-101.png
             real-candidate-zoom-call-100-restored.png
             real-candidate-failure.png
-          if-no-files-found: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'fc48e7d8e896e7efe54f5149f06209a91822e61f')) && 'error' || 'ignore' }}
+          if-no-files-found: ${{ (inputs.room_exact_baseline || (github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.number == 121 && github.event.pull_request.head.ref == 'room/user-layout-exact-20261031' && github.event.pull_request.head.repo.full_name == github.repository && github.event.before == 'b92fc93717d06a068ccec78677a96aeb45e211fb')) && 'error' || 'ignore' }}
           retention-days: 30
